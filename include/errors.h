@@ -26,5 +26,34 @@ typedef enum {
     DIRECTORY_BUSY,// the job's working directory is in use
 } Err;
 
+typedef enum { // basically, where did this error occured
+    ST_NONE = 0,
+    ST_SOURCE_OPEN, // when opening a soruce file
+    ST_SNAPSHOT_READ, // when reading some data like reading a file
+    ST_SNAPSHOT_WRITE, // when writting a file
+    ST_CACHE_OPEN, // when a file was in worker and in it's cache
+    ST_TRANSFER, // during data transfer
+    ST_DIRECTORY, // when error occurs with directories
+    ST_CPU_LIMIT, // setting up the child's cpu limit
+    ST_MEMORY_LIMIT, // when setting mem limit
+    ST_NPROC_LIMIT, // when setting the number of processes limit
+    ST_STDIO, // when reading/writting io
+    ST_EXEC, // when calling exec if exec fails
+    ST_FORK, // when forking the child fails
+    ST_CHECKPOINT, // when data is being stored or job is running and there occurs an error
+    ST_LEASE, // 
+    ST_CLEANUP, // when cleanup the resources after rurnning the job
+    ST_PROTOCOL,// when encoding, decoding network messages
+    ST_SESSION, // when we are doing some communication session between machines
+    ST_LOGGING, // related to logging
+} ErrorStage;
+
+
+typedef struct {
+    Err code;
+    ErrorStage stage;
+    int os_errno;
+    char text[256];
+} ErrorDetail; // THis is going to be all the all knowing struct which is going to contain all the infromation when an error occurs
 
 #endif

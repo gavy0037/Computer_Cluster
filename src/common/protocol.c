@@ -39,7 +39,7 @@ void buffer_free(Buffer *b){
 
 Err ids_push(IdVector *v, uint64_t x){
     if (v->len == v->cap){
-        int new_size = SIZE_MAX/2;
+        size_t new_size = SIZE_MAX/2;
         if (v->cap > new_size/sizeof(uint64_t)){
             return LIMIT_ERROR;
         }
@@ -59,6 +59,7 @@ void ids_free(IdVector *v){
     free(v->data);
     *v = (IdVector){0};
 }
+
 
 Err put_u8(Buffer *b, uint8_t x){
     return buffer_append(b, &x, 1);
@@ -84,8 +85,7 @@ Err put_u64(Buffer *b, uint64_t x){
 Err put_raw(Buffer *b, const void *p, size_t n){
     return buffer_append(b, p, n);
 }
-Err put_bytes(Buffer *b, const void *p, size_t n)
-{
+Err put_bytes(Buffer *b, const void *p, size_t n){
     if (n > UINT32_MAX) {
         return LIMIT_ERROR;
     }
@@ -93,13 +93,11 @@ Err put_bytes(Buffer *b, const void *p, size_t n)
     
     return e == OK ? put_raw(b, p, n) : e;
 }
-Err put_string(Buffer *b, const char *s)
-{
+Err put_string(Buffer *b, const char *s){
     return put_bytes(b, s, strlen(s));
 }
 
-Err get_raw(Reader *r, void *out, size_t n)
-{
+Err get_raw(Reader *r, void *out, size_t n){
     if (r->error != OK) {
         return r->error;
     }
@@ -113,21 +111,18 @@ Err get_raw(Reader *r, void *out, size_t n)
     return OK;
 }
 
-uint8_t get_u8(Reader *r)
-{
+uint8_t get_u8(Reader *r){
     uint8_t x = 0;
     get_raw(r, &x, 1);
     return x;
 }
 
-uint16_t get_u16(Reader *r)
-{
+uint16_t get_u16(Reader *r){
     uint8_t p[2] = {0};
     get_raw(r, p, 2);
     return (uint16_t)((uint16_t)p[0] << 8 | p[1]);
 }
-uint32_t get_u32(Reader *r)
-{
+uint32_t get_u32(Reader *r){
     uint8_t p[4] = {0};
     get_raw(r, p, 4);
     uint32_t x = 0;
@@ -136,8 +131,7 @@ uint32_t get_u32(Reader *r)
     }
     return x;
 }
-uint64_t get_u64(Reader *r)
-{
+uint64_t get_u64(Reader *r){
     uint8_t p[8] = {0};
     get_raw(r, p, 8);
     uint64_t x = 0;
@@ -146,8 +140,7 @@ uint64_t get_u64(Reader *r)
     }
     return x;
 }
-Err get_string(Reader *r, char **out, size_t max)
-{
+Err get_string(Reader *r, char **out, size_t max){
     uint32_t n = get_u32(r);
     if (r->error != OK || n > max || n > r->len - r->pos) {
         return r->error = PROTOCOL_ERROR;
@@ -166,8 +159,7 @@ Err get_string(Reader *r, char **out, size_t max)
     return OK;
 }
 
-Err get_bytes(Reader *r, Buffer *out, size_t max)
-{
+Err get_bytes(Reader *r, Buffer *out, size_t max){
     uint32_t n = get_u32(r);
     if (r->error != OK || n > max || n > r->len - r->pos) {
         return r->error = PROTOCOL_ERROR;
@@ -179,17 +171,114 @@ Err get_bytes(Reader *r, Buffer *out, size_t max)
     r->pos += n;
     return OK;
 }
-Err reader_done(Reader *r)
-{
+Err reader_done(Reader *r){
     return r->error != OK ? r->error : (r->pos == r->len ? OK : PROTOCOL_ERROR);
 }
-void frame_free(Frame *f)
-{
+void frame_free(Frame *f){
     buffer_free(&f->payload);
     *f = (Frame){0};
 }
-void decoder_free(FrameDecoder *d)
-{
+void decoder_free(FrameDecoder *d){
     frame_free(&d->pending);
     *d = (FrameDecoder){0};
+}
+
+Err put_status(Buffer *b, Err code, ErrorStage stage, int saved, char *text){
+    Err error = put_u16(b, code);
+    if (error != OK) {
+        return error;
+    }
+    error = put_u16(b, stage);
+    if (error != OK) {
+        return error;
+    }
+    error = put_u32(b, (uint32_t)saved);
+    if (error != OK) {
+        return error;
+    }
+    return put_string(b, text);
+}
+
+Err get_status(Reader *r, ErrorDetail *out){
+    char *text = NULL;
+    out->code = (Err)get_u16(r);
+    out->stage = (ErrorStage)get_u16(r);
+    out->os_errno = (int32_t)get_u32(r);
+    Err error = get_string(r, &text, sizeof out->text - 1);
+    if (error != OK) {
+        return error;
+    }
+    memcpy(out->text, text, strlen(text) + 1);
+    free(text);
+    return r->error;
+}
+
+Err frame_encode(Message *m, Buffer *out){ // builds the header for the message to be sent over tcp
+    if (m->payload.len > MAX_FRAME_BYTES) { return LIMIT_ERROR; }
+    Buffer h = {0};
+    Err e = put_raw(&h, "OSN1", 4);
+    if (e == OK) e = put_u16(&h, 1);
+    if (e == OK) e = put_u16(&h, m->type);
+    if (e == OK) e = put_u32(&h, 0);
+    if (e == OK) e = put_u32(&h, (uint32_t)m->payload.len);
+    if (e == OK) e = put_u64(&h, m->request_id);
+    if (e == OK) e = put_u64(&h, m->stream_id);
+    if (e == OK) e = put_raw(&h, m->payload.data, m->payload.len);
+    if (e != OK) { 
+        buffer_free(&h);
+        return e;
+    }
+    *out = h;
+    return OK;
+}
+
+Err frame_decode(FrameDecoder *decoder, uint8_t *input_bytes, size_t input_length, size_t *bytes_consumed, Frame *output_frame){
+    *bytes_consumed = 0;
+    if (decoder->header_used < 32) {
+        size_t take = 32 - decoder->header_used;
+        if (take > input_length) {
+            take = input_length;
+        }
+        memcpy(decoder->header + decoder->header_used, input_bytes, take);
+        decoder->header_used += take;
+        input_bytes += take;
+        input_length -= take;
+        *bytes_consumed += take;
+        if (decoder->header_used < 32) {
+            return WOULD_BLOCK;
+        }
+        Reader r;
+        r.data = decoder->header;
+        r.len = 32;
+        uint8_t magic[4];
+        get_raw(&r, magic, 4);
+        uint16_t version = get_u16(&r);
+        decoder->pending.type = get_u16(&r);
+        uint32_t flags = get_u32(&r);
+        decoder->expected = get_u32(&r);
+        decoder->pending.request_id = get_u64(&r);
+        decoder->pending.stream_id = get_u64(&r);
+        if (memcmp(magic, "OSN1", 4) || flags || decoder->expected > MAX_FRAME_BYTES) {
+            return PROTOCOL_ERROR;
+        }
+        if (version != 1) {
+            return VERSION_MISMATCH;
+        }
+    }
+    size_t take = decoder->expected - decoder->body_used;
+    if (take > input_length) {
+        take = input_length;
+    }
+    Err e = buffer_append(&decoder->pending.payload, input_bytes, take);
+    if (e != OK) {
+        return e;
+    }
+    decoder->body_used += take;
+    *bytes_consumed += take;
+    if (decoder->body_used < decoder->expected) {
+        return WOULD_BLOCK;
+    }
+    *output_frame = decoder->pending;
+    *decoder = (FrameDecoder){0};
+    return OK;
 }
