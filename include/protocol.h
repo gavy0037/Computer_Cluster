@@ -51,5 +51,6 @@ void frame_free(Frame *f);
 
 void decoder_free(FrameDecoder *d);
 Err frame_encode(Message *m, Buffer *out);
+Err frame_decode(FrameDecoder *decoder, uint8_t *input_bytes, size_t input_length, size_t *bytes_consumed, Frame *output_frame);
 
 #endif

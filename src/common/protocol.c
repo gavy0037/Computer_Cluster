@@ -60,6 +60,10 @@ void ids_free(IdVector *v){
     *v = (IdVector){0};
 }
 
+void submit_request_free(SubmitRequest *r){
+    free(r->binary);
+    *r = (SubmitRequest){0};
+}
 
 Err put_u8(Buffer *b, uint8_t x){
     return buffer_append(b, &x, 1);

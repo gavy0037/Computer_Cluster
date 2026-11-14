@@ -15,9 +15,14 @@ typedef struct {
 } IdVector;
 
 
+typedef struct{
+    char *binary; //  the exectuabele's file name that i have to run
+} SubmitRequest;
+
 Err buffer_append(Buffer *b, const void *bytes, size_t length);
 void buffer_free(Buffer *b);
 Err ids_push(IdVector *v, uint64_t id);
 void ids_free(IdVector *v);
+void submit_request_free(SubmitRequest *request);
 
 #endif
