@@ -5,6 +5,10 @@
 #include "constant.h"
 #include "errors.h"
 
+typedef struct{
+    uint8_t bytes[16]; // stores a random sequence, to see how is it used, see where is it used to understand what it acutllly meanst
+} Token;
+
 typedef struct {
     uint8_t *data;
     size_t len, cap;
@@ -13,7 +17,6 @@ typedef struct {
     uint64_t *data;
     size_t len, cap;
 } IdVector;
-
 
 typedef struct{
     char *binary; //  the exectuabele's file name that i have to run

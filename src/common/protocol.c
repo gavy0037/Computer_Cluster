@@ -251,7 +251,7 @@ Err frame_decode(FrameDecoder *decoder, uint8_t *input_bytes, size_t input_lengt
         if (decoder->header_used < 32) {
             return WOULD_BLOCK;
         }
-        Reader r;
+        Reader r = {0};
         r.data = decoder->header;
         r.len = 32;
         uint8_t magic[4];
