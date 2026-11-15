@@ -149,3 +149,55 @@ Err discovery_socket_recieve(Discovery *d){
     }
     return PENDING;
 }
+
+Err discovery_begin(Discovery *d , uint16_t port , Endpoint *fallback , uint64_t now){
+    *d = (Discovery){.fd = -1 , .port = port , .result = PENDING};
+    if(fallback){
+        d->fallback = *fallback;
+        d->has_fallback = true;
+    }
+
+    if(udp_open(port , false , &d->fd) != OK){
+        return IO_ERROR;
+    }
+
+    if(random_bytes(d->nonce.bytes , 16) != OK){
+        discovery_close(d);
+        return IO_ERROR;
+    }
+
+    d->attempts = 1;
+    d->deadline = deadline_after(now , 2*NS_PER_SECOND);
+    broadcast_request(d);
+    return OK;
+}
+
+Err discovery_respond(int fd, uint16_t tcp_port, Token epoch){
+    for(int i = 0; i < 16; i++){
+        uint8_t p[512], reply[42] = {'W', 'H', 'O', 'S', 0, 1, 0, 2};
+        struct sockaddr_in source;
+        socklen_t n = sizeof source;
+        ssize_t got = recvfrom(fd, p, sizeof(p), 0, (struct sockaddr *)&source, &n);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return OK;
+        }
+        if (got < 0) {
+            return IO_ERROR;
+        }
+        if (got != 24 || memcmp(p, "WHOS", 4) || p[4] || p[5] != 1 || p[6] || p[7] != 1) {
+            continue;
+        }
+        memcpy(reply + 8, p + 8, 16);
+        reply[24] = (uint8_t)(tcp_port >> 8);
+        reply[25] = (uint8_t)tcp_port;
+        memcpy(reply + 26, epoch.bytes, 16);
+        ssize_t sent = sendto(fd, reply, sizeof(reply), 0, (struct sockaddr *)&source, n);
+        if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            return IO_ERROR;
+        }
+    }
+    return OK;
+}

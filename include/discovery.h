@@ -16,6 +16,7 @@ typedef struct {
     Err result;
 } Discovery;
 
+Err discovery_begin(Discovery *d , uint16_t port , Endpoint *fallback , uint64_t now);
 void discovery_tick(Discovery *d , uint64_t now); // used to reattempt the discovery
 
 Err discovery_result(Discovery *d , Endpoint *out); // puts the result into out
@@ -24,5 +25,7 @@ void discovery_close(Discovery *d);
 Err discovery_recieve(Discovery *d , uint8_t *data, size_t len , Endpoint *source); // process the recieved udp reply
 Err discovery_socket_recieve(Discovery *d); // recieves teh udp reply and pass it to the function discovery_reiecve to process it
 Err discovery_responder_open(uint16_t port, int *out);
+
+Err discovery_repond(int fd , uint16_t tcp_port , Token epoch);
 
 #endif
