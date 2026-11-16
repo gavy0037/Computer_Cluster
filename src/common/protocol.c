@@ -286,3 +286,86 @@ Err frame_decode(FrameDecoder *decoder, uint8_t *input_bytes, size_t input_lengt
     *decoder = (FrameDecoder){0};
     return OK;
 }
+
+bool run_equal(RunKey a, RunKey b){
+    return a.job_id == b.job_id && a.run_id == b.run_id;
+}
+
+bool digest_equal(Digest a, Digest b){
+    return memcmp(a.bytes, b.bytes, 32) == 0;
+}
+
+bool job_terminal(JobState s){
+    return s == COMPLETED || s == FAILED || s == CANCELLED || s == FAILED_PERMANENT;
+}
+
+const char *job_state_name(JobState s){
+    static const char *const names[] = {"INVALID","WAITING","QUEUED","RUNNING","COMPLETED","FAILED","CANCELLED","LOST","FAILED_PERMANENT"};
+
+    return s >= WAITING && s <= FAILED_PERMANENT ? names[s] : "INVALID";
+}
+
+void job_spec_free(JobSpec *s){
+    free(s->original_command);
+    ids_free(&s->dependency_ids);
+    *s = (JobSpec){0};
+}
+
+Err clone_spec(const JobSpec *src, JobSpec *dst){
+    JobSpec x = *src;
+    x.original_command = NULL;
+    x.dependency_ids = (IdVector){0};
+    x.original_command = strdup(src->original_command);
+    if (!x.original_command) {
+        return IO_ERROR;
+    }
+    for (size_t i = 0; i < src->dependency_ids.len; i++) {
+        if (ids_push(&x.dependency_ids, src->dependency_ids.data[i]) != OK) {
+            job_spec_free(&x);
+            return IO_ERROR;
+        }
+    }
+    *dst = x;
+    return OK;
+}
+
+Err put_resource(Buffer *b, Resource x){
+    
+        Err error = put_u32(b, x.cores);
+        if (error != OK) {
+            return error;
+        }
+    
+    
+        error = put_u64(b, x.ram_bytes);
+        if (error != OK) {
+            return error;
+        }
+    
+    return put_u32(b, x.gpus);
+}
+Resource get_resource(Reader *r){
+    Resource x = {0};
+    x.cores = get_u32(r);
+    x.ram_bytes = get_u64(r);
+    x.gpus = get_u32(r);
+    return x;
+}
+
+Err put_run(Buffer *b, RunKey x){
+    
+        Err error = put_u64(b, x.job_id);
+        if (error != OK) {
+            return error;
+        }
+    
+    return put_u64(b, x.run_id);
+}
+
+RunKey get_run(Reader *r)
+{
+    RunKey x;
+    x.job_id = get_u64(r);
+    x.run_id = get_u64(r);
+    return x;
+}

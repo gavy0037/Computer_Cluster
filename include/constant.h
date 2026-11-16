@@ -11,4 +11,7 @@
 #define PENDING_CAPACITY 1024u
 #define MAX_PATH_BYTES 4096u
 #define USERNAME_BYTES 32u
+#define DIGEST_BYTES 32u
+
+
 #endif

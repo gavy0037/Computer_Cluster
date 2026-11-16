@@ -38,19 +38,23 @@ uint16_t get_u16(Reader *r);
 uint32_t get_u32(Reader *r);
 uint64_t get_u64(Reader *r);
 
-
 Err get_raw(Reader *r, void *out, size_t n);
 Err get_string(Reader *r, char **out, size_t max);
 Err get_bytes(Reader *r, Buffer *out, size_t max);
 Err reader_done(Reader *r);
 
-Err put_status(Buffer *b, Err code, ErrorStage stage, int saved, char *text);
+// STEP B-M1.3-C7 to C10 additions
+Err put_resource(Buffer *b, Resource x);
+Resource get_resource(Reader *r);
+Err put_run(Buffer *b, RunKey x);
+RunKey get_run(Reader *r);
+
+Err put_status(Buffer *b, Err code, ErrorStage stage, int saved, const char *text);
 Err get_status(Reader *r, ErrorDetail *out);
 
 void frame_free(Frame *f);
-
 void decoder_free(FrameDecoder *d);
-Err frame_encode(Message *m, Buffer *out);
-Err frame_decode(FrameDecoder *decoder, uint8_t *input_bytes, size_t input_length, size_t *bytes_consumed, Frame *output_frame);
+Err frame_encode(const Message *m, Buffer *out);
+Err frame_decode(FrameDecoder *decoder, const uint8_t *input_bytes, size_t input_length, size_t *bytes_consumed, Frame *output_frame);
 
 #endif
