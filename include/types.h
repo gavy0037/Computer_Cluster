@@ -25,6 +25,16 @@ typedef struct {
 } IdVector;
 
 typedef struct {
+    uint8_t bytes[DIGEST_BYTES]; // The 32 raw SHA-256 hash bytes identifying file contents
+} Digest;
+
+typedef struct {    
+    Digest digest;      // SHA-256 identity of the executable bytes, independent of its filename
+    uint64_t size;           // Exact executable length in bytes, used to validate transfers
+    char safe_basename[256]; // Sanitized filename used for the staged executable; contains no directory traversal path
+} ArtifactRef;
+
+typedef struct {
     uint32_t cores;
     uint64_t ram_bytes;
     uint32_t gpus;
@@ -53,9 +63,6 @@ typedef struct {
 
 typedef struct Connection Connection;   // Forward declaration for a network socket connection
 
-typedef struct {
-    uint8_t bytes[DIGEST_BYTES]; // The 32 raw SHA-256 hash bytes identifying file contents
-} Digest;
 
 typedef struct {
     JobId job_id; // Scheduler-assigned ID of the logical job, retained across its executions
@@ -73,10 +80,33 @@ typedef enum {
     FAILED_PERMANENT  // Exceeded the retry limit after repeated worker failures
 } JobState;
 
+typedef enum { 
+    MODE_FILE = 1,   // The executable is transferred as a snapshot artifact file
+    MODE_DIRECT = 2  // The executable is run directly from the worker's local system by name/path
+} ExecutionMode;
+
 typedef struct {
     char *original_command;  // Owned copy of the submitted executable name or path
+    ExecutionMode mode;      // Whether execution uses a transferred file or a directly resolved command name
+    bool has_artifact;       // Whether the submission has a snapshotted executable described by artifact
+    ArtifactRef artifact;    // Hash, size and safe filename of the executable snapshot, when one exists
+    Resource resources;      // Core, RAM and GPU quantities required for admission and placement
+    uint32_t time_seconds;   // Requested execution time limit, expressed in seconds
+    uint8_t base_priority;   // Submitted priority before waiting-time aging changes the effective priority
+    bool preemptible;        // Whether higher-priority work is allowed to stop and requeue this job
+    uint64_t group_id;       // User-supplied group label used when later submissions resolve group dependencies
     IdVector dependency_ids; // Vector of concrete prerequisite job IDs after group references are expanded
 } JobSpec;
+
+typedef struct {
+    RunKey run;              // Logical job and execution whose measurements these are
+    uint32_t valid_mask;     // Bit flags specifying which measurements are valid (0 alone does not mean valid)
+    uint64_t rss_bytes;      // Current resident memory usage, measured in bytes
+    uint64_t peak_rss_bytes; // Highest resident memory usage reported for the process, in bytes
+    uint64_t faults;         // Reported page-fault count (combined minor and major counts)
+    uint64_t cpu_us;         // CPU time used by the process, measured in microseconds
+    uint64_t sample_seq;     // Sequence number distinguishing newer measurements from older samples
+} Telemetry;
 
 Err buffer_append(Buffer *b, const void *bytes, size_t length);
 void buffer_free(Buffer *b);

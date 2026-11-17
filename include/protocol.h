@@ -43,11 +43,17 @@ Err get_string(Reader *r, char **out, size_t max);
 Err get_bytes(Reader *r, Buffer *out, size_t max);
 Err reader_done(Reader *r);
 
-// STEP B-M1.3-C7 to C10 additions
+
 Err put_resource(Buffer *b, Resource x);
 Resource get_resource(Reader *r);
 Err put_run(Buffer *b, RunKey x);
 RunKey get_run(Reader *r);
+
+Err put_artifact(Buffer *b, const ArtifactRef *a);
+Err get_artifact(Reader *r, ArtifactRef *a);
+Err put_spec(Buffer *b, const JobSpec *s);
+Err get_spec(Reader *r, JobSpec *s);
+Err put_telemetry(Buffer *b, const Telemetry *t);
 
 Err put_status(Buffer *b, Err code, ErrorStage stage, int saved, const char *text);
 Err get_status(Reader *r, ErrorDetail *out);

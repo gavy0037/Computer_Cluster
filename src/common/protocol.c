@@ -369,3 +369,185 @@ RunKey get_run(Reader *r)
     x.run_id = get_u64(r);
     return x;
 }
+
+Err put_artifact(Buffer *b, const ArtifactRef *a){
+    
+    Err error = put_raw(b, a->digest.bytes, 32);
+    if (error != OK) {
+        return error;
+    }
+    
+    error = put_u64(b, a->size);
+    if (error != OK) {
+        return error;
+    }
+    
+    return put_string(b, a->safe_basename);
+}
+
+Err get_artifact(Reader *r, ArtifactRef *a){
+    char *name = NULL;
+    
+    Err error = get_raw(r, a->digest.bytes, 32);
+    if (error != OK) {
+        return error;
+    }
+    
+    a->size = get_u64(r);
+    
+    error = get_string(r, &name, 255);
+    if (error != OK) {
+        return error;
+    }
+    
+    memcpy(a->safe_basename, name, strlen(name) + 1);
+    free(name);
+    return r->error;
+}
+
+Err put_spec(Buffer *b, const JobSpec *s)
+{
+    Err error = put_string(b, s->original_command);
+    if (error != OK) {
+        return error;
+    }
+    
+    error = put_u16(b, s->mode);
+    if (error != OK) {
+        return error;
+    }
+    
+    error = put_u8(b, s->has_artifact);
+    if (error != OK) {
+        return error;
+    }
+    
+    if (s->has_artifact) {
+        Err error = put_artifact(b, &s->artifact);
+        if (error != OK) {
+            return error;
+        }
+    }
+    error = put_resource(b, s->resources);
+    if (error != OK) {
+        return error;
+    }
+   
+    error = put_u32(b, s->time_seconds);
+    if (error != OK) {
+        return error;
+    }
+    
+    error = put_u8(b, s->base_priority);
+    if (error != OK) {
+        return error;
+    }
+    
+    error = put_u8(b, s->preemptible);
+    if (error != OK) {
+        return error;
+    }
+    
+    error = put_u64(b, s->group_id);
+    if (error != OK) {
+        return error;
+    }
+    
+    if (s->dependency_ids.len > PENDING_CAPACITY) {
+        return LIMIT_ERROR;
+    }
+    error = put_u32(b, (uint32_t)s->dependency_ids.len);
+    if (error != OK) {
+        return error;
+    }
+    
+    for (size_t i = 0; i < s->dependency_ids.len; i++) {
+        error = put_u64(b, s->dependency_ids.data[i]);
+        if (error != OK) {
+            return error;
+        }
+    }
+    return OK;
+}
+
+Err get_spec(Reader *r, JobSpec *s)
+{
+    JobSpec x = {0};
+    uint8_t present = 0, preemptible = 0;
+    Err e = get_string(r, &x.original_command, MAX_PATH_BYTES - 1);
+    if (e != OK) {
+        return e;
+    }
+    x.mode = (ExecutionMode)get_u16(r);
+    present = get_u8(r);
+    if (present > 1) {
+        r->error = PROTOCOL_ERROR;
+    }
+    x.has_artifact = present != 0;
+    if (x.has_artifact && get_artifact(r, &x.artifact) != OK) {
+        goto bad;
+    }
+    x.resources = get_resource(r);
+    x.time_seconds = get_u32(r);
+    x.base_priority = get_u8(r);
+    preemptible = get_u8(r);
+    x.preemptible = preemptible != 0;
+    x.group_id = get_u64(r);
+    uint32_t n = get_u32(r);
+    if (n > PENDING_CAPACITY || preemptible > 1 || (x.mode != MODE_FILE && x.mode != MODE_DIRECT) ||!x.resources.cores || !x.resources.ram_bytes || !x.time_seconds || x.base_priority < 1 ||
+        x.base_priority > 3) {
+        r->error = PROTOCOL_ERROR;
+    }
+    if (r->error != OK) {
+        goto bad;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (ids_push(&x.dependency_ids, get_u64(r)) != OK) {
+            r->error = IO_ERROR;
+            goto bad;
+        }
+    }
+    if (r->error != OK) {
+        goto bad;
+    }
+    *s = x;
+    return OK;
+bad:
+    job_spec_free(&x);
+    return r->error == OK ? PROTOCOL_ERROR : r->error;
+}
+
+Err put_telemetry(Buffer *b, const Telemetry *t)
+{
+    Err error = put_run(b, t->run);
+    if (error != OK) {
+        return error;
+    }
+    
+    error = put_u32(b, t->valid_mask);
+    if (error != OK) {
+        return error;
+    }
+    
+    error = put_u64(b, t->rss_bytes);
+    if (error != OK) {
+        return error;
+    }
+    
+    error = put_u64(b, t->peak_rss_bytes);
+    if (error != OK) {
+        return error;
+    }
+    
+    error = put_u64(b, t->faults);
+    if (error != OK) {
+        return error;
+    }
+    
+    error = put_u64(b, t->cpu_us);
+    if (error != OK) {
+        return error;
+    }
+    
+    return put_u64(b, t->sample_seq);
+}
