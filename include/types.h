@@ -105,6 +105,12 @@ typedef enum {
     EXIT_SETUP       // Process failed during worker setup before execution (check setup_stage and os_errno)
 } ExitKind;
 
+enum {
+    VALID_RSS = 1,    // Telemetry.rss_bytes (current resident memory) is valid
+    VALID_PEAK = 2,   // Telemetry.peak_rss_bytes (peak resident memory) is valid
+    VALID_FAULTS = 4, // Telemetry.faults (minor + major page faults) is valid
+    VALID_CPU = 8     // Telemetry.cpu_us (total CPU time in microseconds) is valid
+};
 
 typedef struct {
     char *original_command;  // Owned copy of the submitted executable name or path
