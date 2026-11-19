@@ -80,10 +80,29 @@ typedef enum {
     FAILED_PERMANENT  // Exceeded the retry limit after repeated worker failures
 } JobState;
 
+typedef enum {
+    STOP_NONE = 0, // No stop was requested; process ended on its own
+    STOP_CANCEL,   // Cancelled by user or scheduler
+    WALL_TIMEOUT,  // Exceeded the requested wall-clock execution time limit
+    CPU_TIMEOUT,   // Exceeded the allowed CPU time limit
+    MEMORY_LIMIT,  // Exceeded the allocated RAM limit
+    PREEMPT,       // Stopped and requeued to make room for higher-priority work
+    MIGRATE,       // Stopped to move execution to another worker
+    SESSION_LOST,  // Stopped because the scheduler-worker session disconnected
+    SHUTDOWN       // Stopped because the worker or cluster is shutting down
+} StopReason;
+
 typedef enum { 
     MODE_FILE = 1,   // The executable is transferred as a snapshot artifact file
     MODE_DIRECT = 2  // The executable is run directly from the worker's local system by name/path
 } ExecutionMode;
+
+typedef enum {
+    EXIT_NORMAL = 1, // Process exited normally (check exit_code)
+    EXIT_SIGNAL,     // Process was terminated by a signal (check signal)
+    EXIT_SETUP       // Process failed during worker setup before execution (check setup_stage and os_errno)
+} ExitKind;
+
 
 typedef struct {
     char *original_command;  // Owned copy of the submitted executable name or path
@@ -107,6 +126,19 @@ typedef struct {
     uint64_t cpu_us;         // CPU time used by the process, measured in microseconds
     uint64_t sample_seq;     // Sequence number distinguishing newer measurements from older samples
 } Telemetry;
+
+typedef struct {
+    RunKey run;                    // Execution whose termination is being reported
+    StopReason intent;             // Requested stop reason
+    ExitKind exit_kind;            // Whether termination was a normal exit, signal, or setup failure
+    int32_t exit_code;             // Program exit status when the process exits normally
+    int32_t signal;                // Terminating signal number when killed by a signal
+    uint16_t setup_stage;          // Setup operation that failed (encoded as an ErrorStage value)
+    int32_t os_errno;              // Saved OS error number for a failed setup operation
+    Telemetry final_usage;         // Final resource measurements for this child process
+    uint64_t final_output_offset;  // Run-local byte offset of output required before accepting completion
+    uint64_t final_checkpoint_seq; // Last checkpoint sequence required before accepting completion
+} RunResult;;
 
 Err buffer_append(Buffer *b, const void *bytes, size_t length);
 void buffer_free(Buffer *b);

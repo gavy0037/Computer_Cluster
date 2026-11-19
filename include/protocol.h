@@ -55,6 +55,10 @@ Err put_spec(Buffer *b, const JobSpec *s);
 Err get_spec(Reader *r, JobSpec *s);
 Err put_telemetry(Buffer *b, const Telemetry *t);
 
+Telemetry get_telemetry(Reader *r);
+Err put_result(Buffer *b, const RunResult *x);
+RunResult get_result(Reader *r);
+
 Err put_status(Buffer *b, Err code, ErrorStage stage, int saved, const char *text);
 Err get_status(Reader *r, ErrorDetail *out);
 

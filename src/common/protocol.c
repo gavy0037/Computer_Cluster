@@ -551,3 +551,86 @@ Err put_telemetry(Buffer *b, const Telemetry *t)
     
     return put_u64(b, t->sample_seq);
 }
+Telemetry get_telemetry(Reader *r)
+{
+    Telemetry x = {0};
+    x.run = get_run(r);
+    x.valid_mask = get_u32(r);
+    x.rss_bytes = get_u64(r);
+    x.peak_rss_bytes = get_u64(r);
+    x.faults = get_u64(r);
+    x.cpu_us = get_u64(r);
+    x.sample_seq = get_u64(r);
+    if (x.valid_mask & ~15u) {
+        r->error = PROTOCOL_ERROR;
+    }
+    return x;
+}
+
+Err put_result(Buffer *b, const RunResult *x){
+    Err error = put_run(b, x->run);
+    if (error != OK) {
+        return error;
+    }
+    
+     error = put_u16(b, x->intent);
+    if (error != OK) {
+        return error;
+    }
+    
+     error = put_u16(b, x->exit_kind);
+    if (error != OK) {
+        return error;
+    }
+    
+     error = put_u32(b, (uint32_t)x->exit_code);
+    if (error != OK) {
+        return error;
+    }
+    
+     error = put_u32(b, (uint32_t)x->signal);
+    if (error != OK) {
+        return error;
+    }
+    
+     error = put_u16(b, x->setup_stage);
+    if (error != OK) {
+        return error;
+    }
+    
+     error = put_u32(b, (uint32_t)x->os_errno);
+    if (error != OK) {
+        return error;
+    }
+    
+     error = put_telemetry(b, &x->final_usage);
+    if (error != OK) {
+        return error;
+    }
+    
+     error = put_u64(b, x->final_output_offset);
+    if (error != OK) {
+        return error;
+    }
+    
+    return put_u64(b, x->final_checkpoint_seq);
+}
+
+RunResult get_result(Reader *r){
+    RunResult x = {0};
+    x.run = get_run(r);
+    x.intent = (StopReason)get_u16(r);
+    x.exit_kind = (ExitKind)get_u16(r);
+    x.exit_code = (int32_t)get_u32(r);
+    x.signal = (int32_t)get_u32(r);
+    x.setup_stage = get_u16(r);
+    x.os_errno = (int32_t)get_u32(r);
+    x.final_usage = get_telemetry(r);
+    x.final_output_offset = get_u64(r);
+    x.final_checkpoint_seq = get_u64(r);
+    if (x.intent > SHUTDOWN || x.exit_kind < EXIT_NORMAL || x.exit_kind > EXIT_SETUP ||
+        !run_equal(x.run, x.final_usage.run)) {
+        r->error = PROTOCOL_ERROR;
+    }
+    return x;
+}
