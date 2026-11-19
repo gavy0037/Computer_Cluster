@@ -8,6 +8,7 @@
 #include "errors.h"
 
 typedef uint64_t JobId;
+typedef uint64_t WorkerId;
 typedef uint64_t RunId;
 
 typedef struct{
@@ -61,6 +62,7 @@ typedef struct {
     size_t dependency_count;   // Number of dependencies currently stored in the array
 } SubmitRequest;
 
+typedef struct Scheduler Scheduler;
 typedef struct Connection Connection;   // Forward declaration for a network socket connection
 
 
