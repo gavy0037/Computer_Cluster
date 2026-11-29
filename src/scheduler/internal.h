@@ -12,6 +12,28 @@ typedef struct Job Job;
 typedef struct WorkerRecord WorkerRecord;
 typedef struct RunReceipt RunReceipt;
 
+typedef struct {
+    uint64_t id;         // Scheduler-issued identity of one pending admission operation
+    uint64_t generation; // Generation checked with id when async file work returns (starts at 1)
+} AdmissionTicket;
+
+typedef enum {
+    CAUSE_TIMER,     // Triggered by a periodic scheduler timer tick
+    CAUSE_SUBMIT,    // Triggered by a newly admitted job submission
+    CAUSE_HEARTBEAT, // Triggered by a worker heartbeat updating capacity or state
+    CAUSE_RESULT     // Triggered by a finished run freeing worker resources
+} ScheduleCause;
+
+typedef enum {
+    ART_SNAPSHOT = 1, // Snapshot and hash a source executable into scheduler storage
+    ART_READ          // Read a bounded chunk from an already stored artifact
+} ArtifactTaskKind;
+
+typedef struct {
+    ArtifactTaskKind kind; // Whether completed disk work created a snapshot or read an artifact chunk
+} ArtifactResult;
+
+
 struct WorkerRecord{
     WorkerId id;
     Resource capacity, held; // total and currently held resources for this worker id

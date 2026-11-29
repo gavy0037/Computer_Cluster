@@ -10,6 +10,7 @@
 typedef uint64_t JobId;
 typedef uint64_t WorkerId;
 typedef uint64_t RunId;
+typedef uint64_t StreamId;
 
 typedef struct{
     uint8_t bytes[16]; // stores a random sequence, to see how is it used, see where is it used to understand what it acutllly meanst
