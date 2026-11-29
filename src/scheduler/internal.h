@@ -29,6 +29,30 @@ typedef enum{
     CAUSE_RESULT,
 }ScheduleCause;
 
+typedef struct {
+    uint64_t id;         // Scheduler-issued identity of one pending admission operation
+    uint64_t generation; // Generation checked with id when async file work returns (starts at 1)
+} AdmissionTicket;
+
+typedef enum {
+    ART_SNAPSHOT = 1, // Snapshot and hash a source executable into scheduler storage
+    ART_READ          // Read a bounded chunk from an already stored artifact
+} ArtifactTaskKind;
+
+typedef struct {
+    ArtifactTaskKind kind;  // Whether completed disk work created a snapshot or read an artifact chunk
+    AdmissionTicket ticket; // Pending admission operation to resume when a snapshot result returns
+    ArtifactId artifact_id; // Scheduler-local stored artifact ID created or read by this operation
+    StreamId stream;        // Transfer stream waiting for this chunk read result
+    uint64_t offset;        // Byte offset in the artifact from which the returned chunk was read
+    ExecutionMode mode;     // Whether source resolution selected a transferred file or direct command
+    ArtifactRef ref;        // SHA-256 hash, size, and safe basename of the executable snapshot
+    Buffer bytes;           // Owned file chunk transferred from the helper to the scheduler loop
+    Err error;              // Project-level outcome of the disk operation
+    ErrorStage stage;       // File operation stage that failed, used for error reporting
+    int saved_errno;        // OS errno captured at the failing operation before later calls overwrite it
+} ArtifactResult;
+
 
 typedef struct WorkerRecord{
     WorkerId id;
@@ -51,7 +75,7 @@ typedef struct WorkerRecord{
     Resource claim_held; // the portion that is going to be held so that no other job can take this much resource
 } WorkerRecord;
 
-typedef struct Job{
+typedef struct Job {
     JobId id;
     JobSpec spec;
     JobState state;
@@ -115,6 +139,13 @@ bool worker_cached(const WorkerRecord *w, Digest digest);
 Err worker_cache_add(WorkerRecord *w, Digest digest);
 void worker_cache_remove(WorkerRecord *w, Digest digest);
 RunReceipt *receipt_find(Scheduler *s, WorkerId worker, RunKey key);
+Err artifact_service_open(ArtifactService **, const char *);
+Err artifact_submit(ArtifactService *, AdmissionTicket, const char *);
+Err artifact_read_chunk(ArtifactService *, ArtifactId, StreamId, uint64_t, uint32_t);
+int artifact_notification_fd(const ArtifactService *);
+Err artifact_take_result(ArtifactService *, ArtifactResult *);
+void artifact_result_free(ArtifactResult *);
+void artifact_service_close(ArtifactService *);
 
 void release_holds(Scheduler *s, JobId trigger);
 void claim_abort(Scheduler *s, WorkerRecord *w);

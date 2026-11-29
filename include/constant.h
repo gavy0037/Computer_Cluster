@@ -12,6 +12,6 @@
 #define MAX_PATH_BYTES 4096u
 #define USERNAME_BYTES 32u
 #define DIGEST_BYTES 32u
-
+#define TRANSFER_CHUNK_BYTES 8192u
 
 #endif

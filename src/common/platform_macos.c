@@ -61,4 +61,18 @@ Err platform_sample(pid_t pid, Telemetry *out){
     return OK;
 }
 
+Err platform_normalize_usage(const struct rusage *r, Telemetry *out)
+{
+    if (r->ru_maxrss < 0) {
+        return LIMIT_ERROR;
+    }
+    uint64_t peak = (uint64_t)r->ru_maxrss;
+    if (peak > out->peak_rss_bytes) {
+        out->peak_rss_bytes = peak;
+    }
+    out->cpu_us = (uint64_t)r->ru_utime.tv_sec * 1000000 + r->ru_utime.tv_usec +(uint64_t)r->ru_stime.tv_sec * 1000000 + r->ru_stime.tv_usec;
+    out->faults = (uint64_t)r->ru_minflt + (uint64_t)r->ru_majflt;
+    out->valid_mask |= VALID_PEAK | VALID_CPU | VALID_FAULTS;
+    return OK;
+}
 
