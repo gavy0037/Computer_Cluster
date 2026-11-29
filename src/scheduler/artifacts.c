@@ -478,3 +478,67 @@ Err artifact_read_chunk(ArtifactService *a, ArtifactId id, StreamId stream, uint
     }
     return e;
 }
+
+int artifact_notification_fd(const ArtifactService *a)
+{
+    return a->notify[0];
+}
+
+Err artifact_take_result(ArtifactService *a, ArtifactResult *out)
+{
+    char bytes[64];
+    while (read(a->notify[0], bytes, sizeof bytes) > 0) {
+    }
+    pthread_mutex_lock(&a->mutex);
+    DiskTask *t = a->results;
+    if (!t) {
+        pthread_mutex_unlock(&a->mutex);
+        return WOULD_BLOCK;
+    }
+    a->results = t->next;
+    if (!a->results) {
+        a->results_tail = NULL;
+    }
+    a->outstanding--;
+    pthread_mutex_unlock(&a->mutex);
+    *out = t->result;
+    free(t);
+    return OK;
+}
+
+void artifact_result_free(ArtifactResult *r)
+{
+    buffer_free(&r->bytes);
+    *r = (ArtifactResult){0};
+}
+
+void artifact_service_close(ArtifactService *a)
+{
+    if (!a) {
+        return;
+    }
+    pthread_mutex_lock(&a->mutex);
+    a->stopping = true;
+    pthread_cond_broadcast(&a->ready);
+    pthread_mutex_unlock(&a->mutex);
+    pthread_join(a->thread, NULL);
+    DiskTask *t = a->results;
+    while (t) {
+        DiskTask *next = t->next;
+        artifact_result_free(&t->result);
+        free(t);
+        t = next;
+    }
+    StoredArtifact *p = a->stored;
+    while (p) {
+        StoredArtifact *next = p->next;
+        unlink(p->path);
+        free(p);
+        p = next;
+    }
+    close(a->notify[0]);
+    close(a->notify[1]);
+    pthread_cond_destroy(&a->ready);
+    pthread_mutex_destroy(&a->mutex);
+    free(a);
+}

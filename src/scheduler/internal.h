@@ -82,6 +82,9 @@ RunReceipt *receipt_find(Scheduler *s, WorkerId worker, RunKey key);
 Err artifact_service_open(ArtifactService **, const char *);
 Err artifact_submit(ArtifactService *, AdmissionTicket, const char *);
 Err artifact_read_chunk(ArtifactService *, ArtifactId, StreamId, uint64_t, uint32_t);
-
+int artifact_notification_fd(const ArtifactService *);
+Err artifact_take_result(ArtifactService *, ArtifactResult *);
+void artifact_result_free(ArtifactResult *);
+void artifact_service_close(ArtifactService *);
 
 #endif
