@@ -11,31 +11,99 @@
 typedef struct Job Job;
 typedef struct WorkerRecord WorkerRecord;
 typedef struct RunReceipt RunReceipt;
+typedef uint64_t ArtifactId;
 
-struct WorkerRecord{
+typedef struct{
+    uint64_t begin, end; // logical output offsets across runs
+} OutputTail;
+
+typedef struct{
+    unsigned phase, retries; // current transfer stage and retry count
+    Buffer memory, chunk; // in-memory checkpoint payload and async file chunk
+} ProgramTx;
+
+typedef enum{ 
+    CAUSE_TIMER,
+    CAUSE_SUBMIT,
+    CAUSE_HEARTBEAT,
+    CAUSE_RESULT,
+}ScheduleCause;
+
+
+typedef struct WorkerRecord{
     WorkerId id;
     Resource capacity, held; // total and currently held resources for this worker id
+
+    WorkerState health;
+    bool draining , attached , inventory_ready , departed , cpu_valid;
+    // draining means that this worker is not accepting any jobs now
+    // attached means if it's attached to out scheduler
+    // inventory ready means that cache is ready
+    // departed means that that this worker's departure occred nicely
+    uint32_t cpu_load , running; // load percent and count of running jobs on this worker
+
+    Job **active;
+    size_t active_count , active_cap;
     Digest *cache, *cache_pending; // current and incoming cache inventory
     size_t cache_count, cache_pending_count, cache_pending_cap;
-};
 
-struct Job{
+    JobId claim_trigger; // the job id for which this worker has preemted his jobs
+    Resource claim_held; // the portion that is going to be held so that no other job can take this much resource
+} WorkerRecord;
+
+typedef struct Job{
     JobId id;
-};
+    JobSpec spec;
+    JobState state;
+    RunPhase phase;
+    RunKey run;
+    RunReceipt *receipt;
+    WorkerRecord *worker;
+    JobId hold_trigger; // it is zero if there is not triggered job, so while this is non zero, scheduler won't dispatch it
+    bool claim_pending , terminal_processed; // if this is high priority job, this will say if the claim has been made or not
 
-struct RunReceipt{
+    bool reservation , returned , cancel_requested , counted_running;
+    // reservaton - that this job owns resources of worker or not
+    // if this job has returned
+
+    uint64_t queued_since , queued_total , dependency_wave;
+    uint64_t defer_until , run_base;
+    ArtifactId artifact_id;
+    bool owns_artifact , run_owns_artifact;
+    OutputTail output;
+    Telemetry telemetry;
+    bool have_result, have_data_end, result_ack_pending;
+
+    uint64_t received_run_output, received_checkpoint_seq , end_output , end_checkpoint;
+
+    bool prepare_sent, accepted, prepared_received, start_sent;
+
+    int input_stage;
+    bool force_program;
+    ProgramTx tx;
+
+    bool stop_pending, stop_sent;
+    StopReason stop_reason;
+    char diagnosis[256] , last_reason[256];
+
+} Job;
+
+typedef struct RunReceipt{
     RunKey run; // the job and run this receipt belongs to
     WorkerRecord *worker; // the worker that ran it
     RunReceipt *next;
-};
+} RunReceipt;
 
-struct Scheduler{
+typedef struct Scheduler{
+    ArtifactService *artifacts;
     Job **jobs; // pointers to the scheduler's jobs
     WorkerRecord **workers; // pointers to the scheduler's workers
     size_t job_count, job_cap; // this is for job array
     size_t worker_count, worker_cap; // this is for worker array
     RunReceipt *receipts; // list of execution receipts
-};
+
+    uint64_t next_job, next_worker, next_run, next_template, next_stream, next_ticket, next_event;
+} Scheduler;
 
 Err store_pointer(void *items, size_t *len, size_t *cap, void *item, void **out);
 Job *job_find(const Scheduler *s, JobId id);
@@ -47,5 +115,19 @@ bool worker_cached(const WorkerRecord *w, Digest digest);
 Err worker_cache_add(WorkerRecord *w, Digest digest);
 void worker_cache_remove(WorkerRecord *w, Digest digest);
 RunReceipt *receipt_find(Scheduler *s, WorkerId worker, RunKey key);
+
+void release_holds(Scheduler *s, JobId trigger);
+void claim_abort(Scheduler *s, WorkerRecord *w);
+
+Err reserve_run(Scheduler *s, JobId id, WorkerId worker, uint64_t now, RunKey *out);
+void release_run(Scheduler *s, Job *j);
+void admission_release(Scheduler *s, Job *j);
+
+void schedule_request(Scheduler *s, ScheduleCause cause);
+
+Err artifact_retain(ArtifactService *a, ArtifactId id);
+void artifact_release(ArtifactService *a, ArtifactId id);
+
+
 
 #endif

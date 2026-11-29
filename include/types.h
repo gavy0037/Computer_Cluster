@@ -64,6 +64,8 @@ typedef struct {
 
 typedef struct Scheduler Scheduler;
 typedef struct Connection Connection;   // Forward declaration for a network socket connection
+typedef struct ArtifactService ArtifactService;
+typedef struct ArtifactService ArtifactService;
 
 
 typedef struct {
@@ -82,8 +84,26 @@ typedef enum {
     FAILED_PERMANENT  // Exceeded the retry limit after repeated worker failures
 } JobState;
 
+typedef enum{
+    ALIVE = 1,
+    SUSPECTED,
+    DEAD,
+    DRAINING,
+} WorkerState;
+
+typedef enum{
+    PH_NONE = 0,
+    PREPARING,
+    READY,
+    START_SENT,
+    EXECUTING,
+    STOPPING,
+    FLUSHING,
+    DONE,
+} RunPhase;
+
 typedef enum {
-    STOP_NONE = 0, // No stop was requested; process ended on its own
+    STOP_NONE = 1, // No stop was requested; process ended on its own
     STOP_CANCEL,   // Cancelled by user or scheduler
     WALL_TIMEOUT,  // Exceeded the requested wall-clock execution time limit
     CPU_TIMEOUT,   // Exceeded the allowed CPU time limit
