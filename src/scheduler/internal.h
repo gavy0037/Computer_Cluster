@@ -30,7 +30,17 @@ typedef enum {
 } ArtifactTaskKind;
 
 typedef struct {
-    ArtifactTaskKind kind; // Whether completed disk work created a snapshot or read an artifact chunk
+    ArtifactTaskKind kind;  // Whether completed disk work created a snapshot or read an artifact chunk
+    AdmissionTicket ticket; // Pending admission operation to resume when a snapshot result returns
+    ArtifactId artifact_id; // Scheduler-local stored artifact ID created or read by this operation
+    StreamId stream;        // Transfer stream waiting for this chunk read result
+    uint64_t offset;        // Byte offset in the artifact from which the returned chunk was read
+    ExecutionMode mode;     // Whether source resolution selected a transferred file or direct command
+    ArtifactRef ref;        // SHA-256 hash, size, and safe basename of the executable snapshot
+    Buffer bytes;           // Owned file chunk transferred from the helper to the scheduler loop
+    Err error;              // Project-level outcome of the disk operation
+    ErrorStage stage;       // File operation stage that failed, used for error reporting
+    int saved_errno;        // OS errno captured at the failing operation before later calls overwrite it
 } ArtifactResult;
 
 
@@ -69,5 +79,9 @@ bool worker_cached(const WorkerRecord *w, Digest digest);
 Err worker_cache_add(WorkerRecord *w, Digest digest);
 void worker_cache_remove(WorkerRecord *w, Digest digest);
 RunReceipt *receipt_find(Scheduler *s, WorkerId worker, RunKey key);
+Err artifact_service_open(ArtifactService **, const char *);
+Err artifact_submit(ArtifactService *, AdmissionTicket, const char *);
+Err artifact_read_chunk(ArtifactService *, ArtifactId, StreamId, uint64_t, uint32_t);
+
 
 #endif

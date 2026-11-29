@@ -205,4 +205,276 @@ Err artifact_retain(ArtifactService *a, ArtifactId id)
     return e;
 }
 
+void artifact_release(ArtifactService *a, ArtifactId id)
+{
+    pthread_mutex_lock(&a->mutex);
+    StoredArtifact *p = artifact_find(a, id);
+    if (p && p->references) {
+        p->references--;
+    }
+    pthread_cond_signal(&a->ready);
+    pthread_mutex_unlock(&a->mutex);
+}
 
+static StoredArtifact *take_unused(ArtifactService *a)
+{
+    StoredArtifact **slot = &a->stored;
+    while (*slot) {
+        StoredArtifact *p = *slot;
+        if (!p->references) {
+            *slot = p->next;
+            return p;
+        }
+        slot = &p->next;
+    }
+    return NULL;
+}
+
+static void publish(ArtifactService *a, DiskTask *task)
+{
+    pthread_mutex_lock(&a->mutex);
+    task->next = NULL;
+    if (a->results_tail) {
+        a->results_tail->next = task;
+    } else {
+        a->results = task;
+    }
+    a->results_tail = task;
+    pthread_mutex_unlock(&a->mutex);
+    char byte = 1;
+    ssize_t rc;
+    do {
+        rc = write(a->notify[1], &byte, 1);
+    } while (rc < 0 && errno == EINTR);
+   
+}
+
+static void perform_snapshot(ArtifactService *a, DiskTask *t)
+{
+    SnapshotResult r = {0};
+    Err e = snapshot_file(t->path, a->root, &r);
+    t->result.mode = r.mode;
+    t->result.ref = r.artifact;
+    t->result.stage = r.stage;
+    t->result.saved_errno = r.saved_errno;
+    if (e == OK && r.mode == MODE_FILE) {
+        StoredArtifact *p = calloc(1, sizeof *p);
+        if (!p) {
+            unlink(r.stored_path);
+            e = IO_ERROR;
+        } else {
+            memcpy(p->path, r.stored_path, strlen(r.stored_path) + 1);
+            pthread_mutex_lock(&a->mutex);
+            if (a->next_id == UINT64_MAX) {
+                e = LIMIT_ERROR;
+            } else {
+                p->id = ++a->next_id;
+                p->references = 1;
+                p->next = a->stored;
+                a->stored = p;
+                t->result.artifact_id = p->id;
+            }
+            pthread_mutex_unlock(&a->mutex);
+            if (e != OK) {
+                unlink(p->path);
+                free(p);
+            }
+        }
+    }
+    t->result.error = e;
+    if (e == OK) {
+        t->result.stage = ST_NONE;
+    }
+}
+
+static void perform_read(ArtifactService *a, DiskTask *t)
+{
+    int fd = open(t->path, O_RDONLY | O_CLOEXEC);
+    Err e = fd < 0 ? IO_ERROR : OK;
+    int saved = errno;
+    if (e == OK) {
+        uint8_t bytes[TRANSFER_CHUNK_BYTES];
+        ssize_t n;
+        do {
+            n = pread(fd, bytes, t->max_bytes, (off_t)t->offset);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            e = IO_ERROR;
+            saved = errno;
+        } else {
+            e = buffer_append(&t->result.bytes, bytes, (size_t)n);
+            if (e != OK) {
+                saved = errno;
+            }
+        }
+        close(fd);
+    }
+    t->result.error = e;
+    t->result.stage = e == OK ? ST_NONE : ST_SNAPSHOT_READ;
+    t->result.saved_errno = e == OK ? 0 : saved;
+    artifact_release(a, t->artifact);
+}
+
+static void *disk_worker(void *argument)
+{
+    ArtifactService *a = argument;
+    while(1){
+        pthread_mutex_lock(&a->mutex);
+        StoredArtifact *dead = take_unused(a);
+        while (!dead && !a->head && !a->stopping) {
+            pthread_cond_wait(&a->ready, &a->mutex);
+            dead = take_unused(a);
+        }
+        if (dead) {
+            pthread_mutex_unlock(&a->mutex);
+            unlink(dead->path);
+            free(dead);
+            continue;
+        }
+        if (!a->head && a->stopping) {
+            pthread_mutex_unlock(&a->mutex);
+            break;
+        }
+        DiskTask *t = a->head;
+        a->head = t->next;
+        if (!a->head) {
+            a->tail = NULL;
+        }
+        pthread_mutex_unlock(&a->mutex);
+        if (t->kind == ART_SNAPSHOT) {
+            perform_snapshot(a, t);
+        } else {
+            perform_read(a, t);
+        }
+        publish(a, t);
+    }
+    return NULL;
+}
+
+Err artifact_service_open(ArtifactService **out, const char *root)
+{
+    if (strlen(root) >= MAX_PATH_BYTES) {
+        return LIMIT_ERROR;
+    }
+    ArtifactService *a = calloc(1, sizeof *a);
+    if (!a) {
+        return IO_ERROR;
+    }
+    a->notify[0] = a->notify[1] = -1;
+    strcpy(a->root, root);
+    if (mkdir(root, 0700) < 0 && errno != EEXIST) {
+        free(a);
+        return IO_ERROR;
+    }
+    struct stat st;
+    if (lstat(root, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+        (st.st_mode & 077)) {
+        free(a);
+        return IO_ERROR;
+    }
+    if (pthread_mutex_init(&a->mutex, NULL) != 0) {
+        free(a);
+        return IO_ERROR;
+    }
+    if (pthread_cond_init(&a->ready, NULL) != 0) {
+        pthread_mutex_destroy(&a->mutex);
+        free(a);
+        return IO_ERROR;
+    }
+    if (pipe(a->notify) < 0) {
+        goto bad;
+    }
+    if (fd_nonblocking_cloexec(a->notify[0]) != OK || fd_nonblocking_cloexec(a->notify[1]) != OK) {
+        goto bad;
+    }
+    if (pthread_create(&a->thread, NULL, disk_worker, a) != 0) goto bad;
+    *out = a;
+    return OK;
+bad:
+    if (a->notify[0] >= 0) {
+        close(a->notify[0]);
+    }
+    if (a->notify[1] >= 0) {
+        close(a->notify[1]);
+    }
+    pthread_cond_destroy(&a->ready);
+    pthread_mutex_destroy(&a->mutex);
+    free(a);
+    return IO_ERROR;
+}
+
+
+static Err queue_task(ArtifactService *a, DiskTask *t)
+{
+    pthread_mutex_lock(&a->mutex);
+    if (a->stopping || a->outstanding >= PENDING_CAPACITY + 32u) {
+        pthread_mutex_unlock(&a->mutex);
+        return BUSY;
+    }
+    if (t->kind == ART_READ) {
+        StoredArtifact *p = artifact_find(a, t->artifact);
+        if (!p || !p->references || p->references == UINT64_MAX) {
+            pthread_mutex_unlock(&a->mutex);
+            return NOT_FOUND;
+        }
+        p->references++;
+        strcpy(t->path, p->path);
+    }
+    t->next = NULL;
+    if (a->tail) {
+        a->tail->next = t;
+    } else {
+        a->head = t;
+    }
+    a->tail = t;
+    a->outstanding++;
+    pthread_cond_signal(&a->ready);
+    pthread_mutex_unlock(&a->mutex);
+    return OK;
+}
+
+Err artifact_submit(ArtifactService *a, AdmissionTicket ticket, const char *path)
+{
+    if (strlen(path) >= MAX_PATH_BYTES) {
+        return LIMIT_ERROR;
+    }
+    DiskTask *t = calloc(1, sizeof *t);
+    if (!t) {
+        return IO_ERROR;
+    }
+    t->kind = ART_SNAPSHOT;
+    t->ticket = ticket;
+    strcpy(t->path, path);
+    t->result.kind = ART_SNAPSHOT;
+    t->result.ticket = ticket;
+    Err e = queue_task(a, t);
+    if (e != OK) {
+        free(t);
+    }
+    return e;
+}
+
+Err artifact_read_chunk(ArtifactService *a, ArtifactId id, StreamId stream, uint64_t offset, uint32_t max_bytes)
+{
+    if (!max_bytes || max_bytes > TRANSFER_CHUNK_BYTES || (uint64_t)(off_t)offset != offset) {
+        return LIMIT_ERROR;
+    }
+    DiskTask *t = calloc(1, sizeof *t);
+    if (!t) {
+        return IO_ERROR;
+    }
+    t->kind = ART_READ;
+    t->artifact = id;
+    t->stream = stream;
+    t->offset = offset;
+    t->max_bytes = max_bytes;
+    t->result.kind = ART_READ;
+    t->result.artifact_id = id;
+    t->result.stream = stream;
+    t->result.offset = offset;
+    Err e = queue_task(a, t);
+    if (e != OK) {
+        free(t);
+    }
+    return e;
+}
