@@ -12,7 +12,7 @@ void owner_event(Scheduler *s, const char *owner, const char *format, ...){
     vsnprintf(text, sizeof text, format, args);
     va_end(args);
     for(Peer *p = s->clients; p; p = p->next){
-        if(p->role == PEER_CLIENT && !strcmp(p->user, owner)) send_text(&p->io, EVENT, text);
+        if(p->user[0] && !strcmp(p->user, owner)) send_text(&p->io, EVENT, text);
     }
 }
 
