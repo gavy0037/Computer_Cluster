@@ -16,18 +16,19 @@ typedef struct {
     size_t references; // jobs,runs and results currently keeping these bytes alive
 } Artifact;
 
+typedef enum {
+    PEER_NEW = 0, // connected, first frame not seen yet
+    PEER_CLIENT,  // sent CLIENT_LOGIN
+    PEER_WORKER,  // sent WORKER_REGISTER
+} PeerRole;
+
 struct Peer {
-    Connection io;
+    Connection io; // must stay first: handlers cast Connection * back to Peer *
+    PeerRole role;
+    char user[USERNAME_BYTES]; // client login name
     JobId following; // zero when this client is not following a job
     Peer *next; // next connected client in the scheduler list
 };
-
-typedef enum {
-    REQUEUE_LOSS, //worker deid while job was running
-    REQUEUE_PREEMPT, // job was being stopped for highpriority jobs]
-    REQUEUE_MIGRATE, // job is not being retransmitted to another worker
-    REQUEUE_PREPARE // Worker reported busy, during and 
-} RequeueReason;
 
 typedef struct {
     JobId job_id;
@@ -47,6 +48,8 @@ typedef struct WorkerRecord{
     // attached means if it's attached to out scheduler
     // departed means that that this worker's departure occred nicely
     uint32_t cpu_load , running; // load percent and count of running jobs on this worker
+    Digest *cached; // executable hashes the worker reported in its inventory
+    size_t cached_count;
 
 } WorkerRecord;
 
@@ -71,6 +74,8 @@ struct Job {
     uint64_t received_run_output; // Number of contiguous output bytes received for the current run
     StopReason stop_reason;
     char diagnosis[256] , last_reason[256];
+    WorkerId avoid; // migration source worker to avoid when another one fits
+    uint64_t checkpoint_seq; // number of the latest stored checkpoint
 
 };
 
@@ -85,11 +90,10 @@ struct Scheduler {
     Peer *clients; // connected clients used for forwarding followed output
     size_t pending_count; // submissions and jobs using pending queue capacity
     bool priority, stopping; // priority scheduling policy enabled and shutdown flags
-    Job **ordered; // temporary queued-job list sorted for one scheduling pass
-    size_t order_count, order_next, worker_next; // resume point between bounded matching slices
     bool scheduling_requested;
 
     uint64_t next_job, next_worker, next_run, next_stream, next_event;
+    uint64_t last_pass; // monotonic time of the last scheduling pass
 };
 
 Err store_pointer(void *items, size_t *len, size_t *cap, void *item, void **out);
@@ -112,26 +116,27 @@ Err reserve_job_on_worker(Scheduler *s, Job *j, WorkerRecord *w, uint64_t now, R
 void release_run(Scheduler *s, Job *j);
 
 void admission_release(Scheduler *s, Job *j);
-Err admission_return(Scheduler *s, JobId id, RequeueReason reason, uint64_t now);
+Err admission_return(Scheduler *s, Job *j, const char *why, uint64_t now);
 Err validate_submit(const SubmitRequest *request, ErrorDetail *why);
-Err admission_begin(Scheduler *s, const char *owner, const SubmitRequest *request, uint64_t now, JobId *out);
+Err admission_begin(Scheduler *s, const char *owner, const SubmitRequest *request, uint64_t now, ErrorDetail *why, JobId *out);
 // consumes the result,including cancellation and preparation failures
 void admission_complete(Scheduler *s, ArtifactResult *result, uint64_t now);
 
 
 void schedule_request(Scheduler *s);
 uint8_t job_priority(const Job *j, uint64_t now);
-// call again after dispatching a run,would block means give the event loop a turn first
-Err schedule_slice(Scheduler *s, uint64_t now, size_t max_work, WorkerId *worker, RunKey *run);
+void schedule_pass(Scheduler *s, uint64_t now);
+bool worker_has(const WorkerRecord *w, Digest d);
+Err send_assignment(Scheduler *s, Job *j, WorkerRecord *w, uint64_t now);
 void job_transition(Scheduler *s, Job *j, JobState state, const char *reason, uint64_t now);
 Err job_started(Scheduler *s, WorkerId worker, RunKey run, uint64_t now);
 Err job_result(Scheduler *s, WorkerId worker, const RunResult *result, uint64_t now);
 void scheduler_event(Scheduler *s, Job *j, JobState previous, const char *reason);
+void owner_event(Scheduler *s, const char *owner, const char *format, ...);
 
 Err artifact_retain(Artifact *program);
 void artifact_release(Artifact *program);
 Err output_append(Scheduler *, RunKey, uint64_t, const uint8_t *, size_t);
-Err checkpoint_accept(Scheduler *, RunKey, uint64_t, const uint8_t *, size_t, uint64_t);
 // log frames contain a job id followed by length-prefixed bytes
 Err logs_send(Scheduler *s, Peer *p, JobId id, bool follow);
 Err logs_unfollow(Peer *p);

@@ -65,7 +65,9 @@ Err logs_send(Scheduler *s, Peer *p, JobId id, bool follow){
     Job *j = job_find(s, id);
     if(!j) return NOT_FOUND;
     if(p->following) return BUSY;
-    Err e = send_log(p, LOGS_BEGIN, id, NULL, 0);
+    char header[96];
+    snprintf(header, sizeof header, "--- Job %llu output (last %zu bytes) ---\n", (unsigned long long)id, j->output.len);
+    Err e = send_log(p, LOGS_BEGIN, id, header, strlen(header));
     if(e == OK) e = send_chunks(p, id, j->output.data, j->output.len);
     if(e != OK) return e;
     if(follow && !job_terminal(j->state)){
@@ -92,15 +94,4 @@ void logs_end_followers(Scheduler *s, Job *j){
     for(Peer *p = s->clients; p; p = p->next){
         if(p->following == j->id) end_follow(p, j->id, footer);
     }
-}
-
-// checkpoint storage will be added with migration
-Err checkpoint_accept(Scheduler *s, RunKey run, uint64_t seq, const uint8_t *bytes, size_t n, uint64_t now){
-    (void)s;
-    (void)run;
-    (void)seq;
-    (void)bytes;
-    (void)n;
-    (void)now;
-    return BAD_STATE;
 }

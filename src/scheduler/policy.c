@@ -1,11 +1,12 @@
 #include "internal.h"
+#include <stdio.h>
 #include <stdlib.h>
 
-// works out priority from the time actually spent waiting,never goes below one
+// works out priority from the time waited since the job last entered the queue,never goes below one
 uint8_t job_priority(const Job *j, uint64_t now){
-    uint64_t wait = j->queued_total;
+    uint64_t wait = 0;
     if(j->state == QUEUED && !j->reservation && now >= j->queued_since){
-        wait = deadline_after(wait, now - j->queued_since);
+        wait = now - j->queued_since;
     }
     uint64_t levels = wait / (10 * NS_PER_SECOND);
     return levels >= j->spec.base_priority ? 1 : (uint8_t)(j->spec.base_priority - levels);
@@ -18,82 +19,117 @@ static int ordered_jobs(const void *left, const void *right){
     return (a->id > b->id) - (a->id < b->id);
 }
 
-// asks for a fresh ordered pass after a change to jobs or workers
+// asks for a pass on the next loop turn after a change to jobs or workers
 void schedule_request(Scheduler *s){
-    free(s->ordered);
-    s->ordered = NULL;
     s->scheduling_requested = true;
 }
 
-// builds one ordered list of queued jobs,the scheduler thread owns this temporary list
-static Err order_queue(Scheduler *s, uint64_t now){
-    s->order_count = s->order_next = s->worker_next = 0;
-    for(size_t i = 0; i < s->job_count; i++){
-        if(s->jobs[i]->state == QUEUED) s->order_count++;
+bool worker_has(const WorkerRecord *w, Digest d){
+    for(size_t i = 0; i < w->cached_count; i++){
+        if(digest_equal(w->cached[i], d)) return true;
     }
-    if(s->order_count){
-        if(s->order_count > SIZE_MAX / sizeof *s->ordered) return LIMIT_ERROR;
-        s->ordered = malloc(s->order_count * sizeof *s->ordered);
-        if(!s->ordered) return IO_ERROR;
-        size_t n = 0;
-        for(size_t i = 0; i < s->job_count; i++){
-            Job *j = s->jobs[i];
-            if(j->state != QUEUED) continue;
-            j->effective_priority = s->priority ? job_priority(j, now) : 1;
-            s->ordered[n++] = j;
-        }
-        qsort(s->ordered, s->order_count, sizeof *s->ordered, ordered_jobs);
-    }
-    s->scheduling_requested = false;
-    return OK;
+    return false;
 }
 
-// tries a bounded number of matches and returns one assignment,zero run means idle
-Err schedule_slice(Scheduler *s, uint64_t now, size_t max_work, WorkerId *worker, RunKey *run){
-    *worker = 0;
-    *run = (RunKey){0};
-    if(!max_work) return INVALID_ARGUMENT;
-    if(s->stopping) goto done;
-    if(!s->ordered){
-        if(!s->scheduling_requested) return OK;
-        Err e = order_queue(s, now);
-        if(e != OK) return e;
+static bool usable(const WorkerRecord *w){
+    return w->health == ALIVE && w->attached && !w->draining && !w->departed;
+}
+
+static bool idle(const WorkerRecord *w){
+    return !w->held.cores && !w->held.ram_bytes && !w->held.gpus;
+}
+
+static bool cached(const Job *j, const WorkerRecord *w){
+    return j->spec.mode == MODE_FILE && worker_has(w, j->spec.artifact.digest);
+}
+
+// idle first,then binary cached,then lower cpu load,then fewer jobs,then lower id; rule says which one decided
+static int compare(const Job *j, const WorkerRecord *a, const WorkerRecord *b, const char **rule){
+    if(idle(a) != idle(b)){
+        *rule = "idle vs busy";
+        return idle(a) ? -1 : 1;
     }
-    while(max_work && s->order_next < s->order_count){
-        Job *j = s->ordered[s->order_next];
-        if(j->state != QUEUED || (s->priority && j->reservation)){
-            s->order_next++;
-            s->worker_next = 0;
-            max_work--;
+    if(cached(j, a) != cached(j, b)){
+        *rule = "binary cached vs not cached within the same idle/busy group";
+        return cached(j, a) ? -1 : 1;
+    }
+    if(a->cpu_load != b->cpu_load){
+        *rule = "lower CPU load";
+        return a->cpu_load < b->cpu_load ? -1 : 1;
+    }
+    if(a->running != b->running){
+        *rule = "fewer running jobs";
+        return a->running < b->running ? -1 : 1;
+    }
+    *rule = "lower worker ID";
+    return a->id < b->id ? -1 : 1;
+}
+
+// picks the best qualifying worker and logs the decision,null when none fits
+static WorkerRecord *pick_worker(Scheduler *s, Job *j){
+    WorkerRecord *best = NULL, *second = NULL;
+    bool other = false;
+    const char *rule = NULL;
+    for(int pass = 0; pass < 2 && !best; pass++){
+        for(size_t i = 0; i < s->worker_count; i++){
+            WorkerRecord *w = s->workers[i];
+            if(!usable(w) || !resources_fit(worker_free(w), j->spec.resources)) continue;
+            // a migrated job avoids its source worker when another worker qualifies
+            if(pass == 0 && j->avoid && w->id == j->avoid){
+                other = true;
+                continue;
+            }
+            if(!best || compare(j, w, best, &rule) < 0){
+                second = best;
+                best = w;
+            }else if(!second || compare(j, w, second, &rule) < 0){
+                second = w;
+            }
+        }
+        if(!other) break;
+    }
+    if(!best) return NULL;
+    char why[160];
+    if(second){
+        compare(j, best, second, &rule);
+        snprintf(why, sizeof why, "chosen over %llu: %s; CPU %u%% vs %u%%", (unsigned long long)second->id, rule,
+                 best->cpu_load / 100, second->cpu_load / 100);
+    }else{
+        snprintf(why, sizeof why, "only qualifying worker");
+    }
+    log_line(&s->log, "SCHEDULER", 0, "Job %llu -> Worker %llu (%s)", (unsigned long long)j->id,
+             (unsigned long long)best->id, why);
+    return best;
+}
+
+// one pass over the queued jobs: fifo stops at the first job that cannot be placed,priority goes on
+void schedule_pass(Scheduler *s, uint64_t now){
+    s->scheduling_requested = false;
+    s->last_pass = now;
+    if(s->stopping || !s->job_count) return;
+    Job **order = malloc(s->job_count * sizeof *order);
+    if(!order) return;
+    size_t count = 0;
+    for(size_t i = 0; i < s->job_count; i++){
+        Job *j = s->jobs[i];
+        if(j->state != QUEUED || j->reservation) continue;
+        j->effective_priority = s->priority ? job_priority(j, now) : 1;
+        order[count++] = j;
+    }
+    qsort(order, count, sizeof *order, ordered_jobs);
+    for(size_t i = 0; i < count; i++){
+        Job *j = order[i];
+        if(j->state != QUEUED || j->reservation) continue;
+        if(!j->program_ready){
+            if(!s->priority) break; // fifo waits for the oldest job's executable to be read
             continue;
         }
-        // fifo waits for its oldest job's file preparation and started confirmation
-        if(j->reservation || !j->program_ready || s->worker_next >= s->worker_count){
-            if(!s->priority) break;
-            s->order_next++;
-            s->worker_next = 0;
-            max_work--;
+        WorkerRecord *w = pick_worker(s, j);
+        if(w){
+            if(send_assignment(s, j, w, now) != OK) schedule_request(s);
             continue;
         }
-        WorkerRecord *w = s->workers[s->worker_next++];
-        max_work--;
-        Err e = reserve_job_on_worker(s, j, w, now, run);
-        if(e == BUSY || e == BAD_STATE) continue;
-        if(e != OK){
-            schedule_request(s);
-            return e;
-        }
-        *worker = w->id;
-        s->order_next++;
-        s->worker_next = 0;
-        log_line(&s->log, "SCHEDULER", 0, "Job %llu -> Worker %llu (first eligible worker with enough resources)",
-                 (unsigned long long)j->id, (unsigned long long)w->id);
-        if(s->priority) return OK;
-        goto done;
+        if(!s->priority) break; // fifo head-of-line blocking
     }
-    if(!max_work && s->order_next < s->order_count) return WOULD_BLOCK;
-done:
-    free(s->ordered);
-    s->ordered = NULL;
-    return OK;
+    free(order);
 }

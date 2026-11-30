@@ -11,12 +11,8 @@ void admission_release(Scheduler *s, Job *j){
     }
 }
 
-// puts the job with this id back in the queue even if its full,reason says why it came back
-Err admission_return(Scheduler *s, JobId id, RequeueReason reason, uint64_t now){
-    Job *j = job_find(s, id);
-    if(!j){
-        return NOT_FOUND;
-    }
+// puts the job back in the queue even if its full,why is the reason shown in the log and owner event
+Err admission_return(Scheduler *s, Job *j, const char *why, uint64_t now){
     if(job_terminal(j->state)){
         return ALREADY_TERMINAL;
     }
@@ -30,56 +26,56 @@ Err admission_return(Scheduler *s, JobId id, RequeueReason reason, uint64_t now)
         s->pending_count++;
     }
     j->queued_since = now;
-    const char *why = "preparation deferred";
-    if(reason == REQUEUE_LOSS){
-        why = "worker lost";
-    }else if(reason == REQUEUE_PREEMPT){
-        why = "preempted";
-    }else if(reason == REQUEUE_MIGRATE){
-        why = "migrated";
-    }
     job_transition(s, j, QUEUED, why, now);
     schedule_request(s);
     return OK;
 }
 
-// accepts one job,out gets its id while the file helper prepares its executable
-Err admission_begin(Scheduler *s, const char *owner, const SubmitRequest *request, uint64_t now, JobId *out){
+// fills the error detail the client will print and returns the code
+static Err refuse(ErrorDetail *why, Err code, const char *text, unsigned long long id){
+    why->code = code;
+    snprintf(why->text, sizeof why->text, text, id);
+    return code;
+}
+
+// accepts one job,out gets its id while the file helper prepares its executable,why gets the reason it was refused
+Err admission_begin(Scheduler *s, const char *owner, const SubmitRequest *request, uint64_t now, ErrorDetail *why, JobId *out){
     if(s->stopping){
-        return BAD_STATE;
+        return refuse(why, BAD_STATE, "Scheduler is shutting down.", 0);
     }
     if(s->pending_count >= PENDING_CAPACITY){
-        return QUEUE_FULL;
+        return refuse(why, QUEUE_FULL, "QUEUE_FULL: Job queue is full (capacity %llu). Try again later.", PENDING_CAPACITY);
     }
-    ErrorDetail why = {0};
-    Err e = validate_submit(request, &why);
+    Err e = validate_submit(request, why);
     if(e != OK){
         return e;
     }
     if(s->next_job == UINT64_MAX){
-        return LIMIT_ERROR;
+        return refuse(why, LIMIT_ERROR, "Could not accept the job.", 0);
     }
     char path[MAX_PATH_BYTES];
     int n = strchr(request->binary, '/') && request->binary[0] != '/' ?
         snprintf(path, sizeof path, "%s/%s", s->startup_cwd, request->binary) :
         snprintf(path, sizeof path, "%s", request->binary);
     if(n < 0 || n >= (int)sizeof path){
-        return LIMIT_ERROR;
+        return refuse(why, LIMIT_ERROR, "Could not accept the job.", 0);
     }
     Job *j = calloc(1, sizeof *j);
     if(!j){
-        return IO_ERROR;
+        return refuse(why, IO_ERROR, "Could not accept the job.", 0);
     }
     j->spec.original_command = strdup(path);
     if(!j->spec.original_command){
         free(j);
-        return IO_ERROR;
+        return refuse(why, IO_ERROR, "Could not accept the job.", 0);
     }
     j->id = s->next_job + 1;
     j->attempt = 1;
     j->spec.resources = request->resources;
     j->spec.time_seconds = request->time_seconds;
     j->spec.base_priority = request->priority;
+    j->spec.preemptible = request->preemptible;
+    j->spec.group_id = request->group_id;
     j->state = QUEUED;
     j->queued_since = now;
     j->pending = true;
@@ -94,7 +90,7 @@ Err admission_begin(Scheduler *s, const char *owner, const SubmitRequest *reques
     if(e != OK){
         job_spec_free(&j->spec);
         free(j);
-        return e;
+        return refuse(why, e, "Could not accept the job.", 0);
     }
     s->next_job = j->id;
     s->pending_count++;
