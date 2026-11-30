@@ -47,6 +47,7 @@ struct Cache {
 
 typedef struct {
     int fd;                                 // Open read-only file descriptor for the run's output.log
+    uint64_t offset;                        // Run-local byte offset of output already read from output.log
 } OutputReader;
 
 typedef struct {
@@ -80,6 +81,11 @@ typedef struct {
     size_t length;              // Number of valid bytes available in bytes for this event
 } BlobEvent;
 
+typedef struct {
+    uint64_t id;         // Scheduler-issued identity of one pending admission operation
+    uint64_t generation; // Generation checked with id when async file work returns (starts at 1)
+} AdmissionTicket;
+
 Err cache_open(Cache *c, const char *directory, uint64_t limit);
 
 
@@ -100,5 +106,9 @@ void worker_close_fds_except(int keep);
 Err child_setup_exec(const RunPreparation *p, int error_fd);
 Err output_open(OutputReader *r, const char *directory);
 Err cache_inventory(const Cache *c, DigestVector *out);
+Err output_read(OutputReader *r, Buffer *bytes);
+void output_commit(OutputReader *r, size_t sent);
+void output_close(OutputReader *r);
+
 
 #endif
