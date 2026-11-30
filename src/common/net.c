@@ -6,7 +6,7 @@
 #include <netinet/in.h>
 #include <unistd.h>
 #include <poll.h>
-#include <stdlib.h>
+#include <string.h>
 
 Err fd_nonblocking_cloexec(int fd){
     int flags = fcntl(fd, F_GETFL);
@@ -17,27 +17,6 @@ Err fd_nonblocking_cloexec(int fd){
     return flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0 ? IO_ERROR : OK;
 }
 
-
-Err random_bytes(void *out, size_t n){
-    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return IO_ERROR;
-    }
-    size_t done = 0;
-    while (done < n) {
-        ssize_t k = read(fd, (uint8_t *)out + done, n - done);
-        if (k < 0 && errno == EINTR) {
-            continue;
-        }
-        if (k <= 0) {
-            close(fd);
-            return IO_ERROR;
-        }
-        done += (size_t)k;
-    }
-    close(fd);
-    return OK;
-}
 
 void connection_init(Connection *c, int fd, size_t limit){
     *c = (Connection){.fd = fd, .limit = limit};
@@ -56,24 +35,8 @@ void connection_close(Connection *c , Err reason){
     c->fd = -1;
     c->closed = true;
     decoder_free(&c->decoder);
-    if(c->active){
-        buffer_free(&c->active->bytes);
-        free(c->active);
-        c->active = NULL;
-    }
-
-    for(int i = 0 ; i < 2 ; i++){
-        TxItem *x = c->head[i];
-        while(x){
-            TxItem *next = x->next;
-            buffer_free(&x->bytes);
-            free(x);
-            x = next;
-        }
-        c->head[i] = c->tail[i] = NULL;
-    }
-
-    c->queued_bytes = 0;
+    buffer_free(&c->output);
+    c->sent = 0;
 }
 
 int connection_events(Connection *c){
@@ -81,7 +44,7 @@ int connection_events(Connection *c){
         return 0;
     }
 
-    return POLLIN | ((c->connecting || c->queued_bytes) ? POLLOUT : 0);
+    return POLLIN | ((c->connecting || c->output.len - c->sent) ? POLLOUT : 0);
 }
 
 Err tcp_listen(uint16_t port, int *out){
@@ -132,84 +95,62 @@ Err tcp_connect(Endpoint ep , Connection *out , size_t limit){
     return out->connecting ? WOULD_BLOCK : OK; // the socket is not closed so that we can wait for this connection, we would block
 }
 
-Err net_enqueue(Connection *c , Message *m , TxClass priority){
+// queues a whole frame,leaves room for control messages when data fills the queue
+Err net_enqueue(Connection *c, Message *m, TxClass priority){
     if(c->closed){
         return DISCONNECTED;
     }
-
     if(priority != TX_CONTROL && priority != TX_DATA){
         return INVALID_ARGUMENT;
     }
     if(m->payload.len > MAX_FRAME_BYTES){
         return LIMIT_ERROR;
     }
-
-    size_t needed = 32+ m->payload.len;
+    size_t needed = 8 + m->payload.len;
     size_t limit = c->limit;
-    if(priority == TX_DATA && limit > 16384) limit-=16384;
-
-    if(needed > limit || c->queued_bytes > limit-needed){
+    if(priority == TX_DATA && limit > 16384){
+        limit -= 16384;
+    }
+    if(needed > limit || c->output.len - c->sent > limit - needed){
         return WOULD_BLOCK;
     }
-
-
-    TxItem *temp = calloc(1 , sizeof(*temp));
-
-    if(!temp) return IO_ERROR;
-    Err e = frame_encode(m , &temp->bytes);
-
-    if(e != OK){
-        free(temp);
-        return e;
+    Buffer frame = {0};
+    Err e = frame_encode(m, &frame);
+    if(e == OK){
+        if(c->sent){
+            memmove(c->output.data, c->output.data + c->sent, c->output.len - c->sent);
+        }
+        c->output.len -= c->sent;
+        c->sent = 0;
+        e = buffer_append(&c->output, frame.data, frame.len);
     }
-
-    if(c->tail[priority]){
-        c->tail[priority]->next = temp;
-    }else{
-        c->head[priority] = temp;
-    }
-
-    c->tail[priority] = temp;
-    c->queued_bytes += needed;
-
-    return OK;
+    buffer_free(&frame);
+    return e;
 }
 
+// sends a bounded amount of queued bytes and remembers where a partial write stopped
 Err flush_tx(Connection *c){
     size_t budget = MAX_FRAME_BYTES;
-    while(budget && c->queued_bytes){
-        if(!c->active){
-            unsigned q = c->head[0] ? 0 : 1;
-            c->active = c->head[q];
-            c->head[q] = c->active->next;
-            if(!c->head[q]){
-                c->tail[q] = NULL;
-            }
-            c->active->next = NULL;
+    while(budget && c->sent < c->output.len){
+        size_t remaining = c->output.len - c->sent;
+        if(remaining > budget){
+            remaining = budget;
         }
-        TxItem *x = c->active;
-        size_t n = x->bytes.len - x->sent;
-        if (n > budget) {
-            n = budget;
-        }
-        ssize_t k = send(c->fd, x->bytes.data + x->sent, n, 0);
-        if (k < 0 && errno == EINTR) {
+        ssize_t n = send(c->fd, c->output.data + c->sent, remaining, MSG_NOSIGNAL);
+        if(n < 0 && errno == EINTR){
             continue;
         }
-        if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        if(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)){
             return OK;
         }
-        if (k <= 0) {
+        if(n <= 0){
             return DISCONNECTED;
         }
-        x->sent += (size_t)k;
-        c->queued_bytes -= (size_t)k;
-        budget -= (size_t)k;
-        if (x->sent == x->bytes.len) {
-            buffer_free(&x->bytes);
-            free(x);
-            c->active = NULL;
-        }
+        c->sent += (size_t)n;
+        budget -= (size_t)n;
+    }
+    if(c->sent == c->output.len){
+        c->sent = c->output.len = 0;
     }
     return OK;
 }

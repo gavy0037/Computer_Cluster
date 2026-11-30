@@ -46,6 +46,8 @@ typedef enum { // basically, where did this error occured
     ST_PROTOCOL,// when encoding, decoding network messages
     ST_SESSION, // when we are doing some communication session between machines
     ST_LOGGING, // related to logging
+    ST_PRIVILEGE,
+    ST_ENVIRONMENT,
 } ErrorStage;
 
 

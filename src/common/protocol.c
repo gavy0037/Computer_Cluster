@@ -1,8 +1,6 @@
-#include "../../include/protocol.h"
+#include "protocol.h"
 #include <stdlib.h>
 #include <string.h>
-#include <limits.h>
-#include "protocol.h"
 
 Err buffer_append(Buffer *b, const void *p, size_t n){
     if (n > SIZE_MAX - b->len) {
@@ -187,7 +185,7 @@ void decoder_free(FrameDecoder *d){
     *d = (FrameDecoder){0};
 }
 
-Err put_status(Buffer *b, Err code, ErrorStage stage, int saved, char *text){
+Err put_status(Buffer *b, Err code, ErrorStage stage, int saved, const char *text){
     Err error = put_u16(b, code);
     if (error != OK) {
         return error;
@@ -217,16 +215,11 @@ Err get_status(Reader *r, ErrorDetail *out){
     return r->error;
 }
 
-Err frame_encode(Message *m, Buffer *out){ // builds the header for the message to be sent over tcp
+Err frame_encode(const Message *m, Buffer *out){ // builds the header for the message to be sent over tcp
     if (m->payload.len > MAX_FRAME_BYTES) { return LIMIT_ERROR; }
     Buffer h = {0};
-    Err e = put_raw(&h, "OSN1", 4);
-    if (e == OK) e = put_u16(&h, 1);
-    if (e == OK) e = put_u16(&h, m->type);
-    if (e == OK) e = put_u32(&h, 0);
-    if (e == OK) e = put_u32(&h, (uint32_t)m->payload.len);
-    if (e == OK) e = put_u64(&h, m->request_id);
-    if (e == OK) e = put_u64(&h, m->stream_id);
+    Err e = put_u32(&h, (uint32_t)m->payload.len);
+    if (e == OK) e = put_u32(&h, m->type);
     if (e == OK) e = put_raw(&h, m->payload.data, m->payload.len);
     if (e != OK) { 
         buffer_free(&h);
@@ -236,10 +229,10 @@ Err frame_encode(Message *m, Buffer *out){ // builds the header for the message 
     return OK;
 }
 
-Err frame_decode(FrameDecoder *decoder, uint8_t *input_bytes, size_t input_length, size_t *bytes_consumed, Frame *output_frame){
+Err frame_decode(FrameDecoder *decoder, const uint8_t *input_bytes, size_t input_length, size_t *bytes_consumed, Frame *output_frame){
     *bytes_consumed = 0;
-    if (decoder->header_used < 32) {
-        size_t take = 32 - decoder->header_used;
+    if (decoder->header_used < 8) {
+        size_t take = 8 - decoder->header_used;
         if (take > input_length) {
             take = input_length;
         }
@@ -248,26 +241,18 @@ Err frame_decode(FrameDecoder *decoder, uint8_t *input_bytes, size_t input_lengt
         input_bytes += take;
         input_length -= take;
         *bytes_consumed += take;
-        if (decoder->header_used < 32) {
+        if (decoder->header_used < 8) {
             return WOULD_BLOCK;
         }
         Reader r = {0};
         r.data = decoder->header;
-        r.len = 32;
-        uint8_t magic[4];
-        get_raw(&r, magic, 4);
-        uint16_t version = get_u16(&r);
-        decoder->pending.type = get_u16(&r);
-        uint32_t flags = get_u32(&r);
+        r.len = 8;
         decoder->expected = get_u32(&r);
-        decoder->pending.request_id = get_u64(&r);
-        decoder->pending.stream_id = get_u64(&r);
-        if (memcmp(magic, "OSN1", 4) || flags || decoder->expected > MAX_FRAME_BYTES) {
+        uint32_t type = get_u32(&r);
+        if(type > UINT16_MAX || decoder->expected > MAX_FRAME_BYTES){
             return PROTOCOL_ERROR;
         }
-        if (version != 1) {
-            return VERSION_MISMATCH;
-        }
+        decoder->pending.type = (uint16_t)type;
     }
     size_t take = decoder->expected - decoder->body_used;
     if (take > input_length) {
@@ -330,20 +315,11 @@ Err clone_spec(const JobSpec *src, JobSpec *dst){
 }
 
 Err put_resource(Buffer *b, Resource x){
-    
-        Err error = put_u32(b, x.cores);
-        if (error != OK) {
-            return error;
-        }
-    
-    
-        error = put_u64(b, x.ram_bytes);
-        if (error != OK) {
-            return error;
-        }
-    
-    return put_u32(b, x.gpus);
+    Err e = put_u32(b, x.cores);
+    if(e == OK) e = put_u64(b, x.ram_bytes);
+    return e == OK ? put_u32(b, x.gpus) : e;
 }
+
 Resource get_resource(Reader *r){
     Resource x = {0};
     x.cores = get_u32(r);
@@ -353,13 +329,8 @@ Resource get_resource(Reader *r){
 }
 
 Err put_run(Buffer *b, RunKey x){
-    
-        Err error = put_u64(b, x.job_id);
-        if (error != OK) {
-            return error;
-        }
-    
-    return put_u64(b, x.run_id);
+    Err e = put_u64(b, x.job_id);
+    return e == OK ? put_u64(b, x.run_id) : e;
 }
 
 RunKey get_run(Reader *r)
@@ -371,186 +342,73 @@ RunKey get_run(Reader *r)
 }
 
 Err put_artifact(Buffer *b, const ArtifactRef *a){
-    
-    Err error = put_raw(b, a->digest.bytes, 32);
-    if (error != OK) {
-        return error;
-    }
-    
-    error = put_u64(b, a->size);
-    if (error != OK) {
-        return error;
-    }
-    
-    return put_string(b, a->safe_basename);
+    Err e = put_raw(b, a->digest.bytes, sizeof a->digest.bytes);
+    if(e == OK) e = put_u64(b, a->size);
+    return e == OK ? put_string(b, a->safe_basename) : e;
 }
 
 Err get_artifact(Reader *r, ArtifactRef *a){
-    char *name = NULL;
-    
-    Err error = get_raw(r, a->digest.bytes, 32);
-    if (error != OK) {
-        return error;
-    }
-    
+    get_raw(r, a->digest.bytes, sizeof a->digest.bytes);
     a->size = get_u64(r);
-    
-    error = get_string(r, &name, 255);
-    if (error != OK) {
-        return error;
+    char *name;
+    Err e = get_string(r, &name, sizeof a->safe_basename - 1);
+    if(e != OK){
+        return e;
     }
-    
-    memcpy(a->safe_basename, name, strlen(name) + 1);
+    if(!*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..")){
+        e = r->error = PROTOCOL_ERROR;
+    }else{
+        strcpy(a->safe_basename, name);
+    }
     free(name);
-    return r->error;
+    return e;
 }
 
-Err put_spec(Buffer *b, const JobSpec *s)
-{
-    Err error = put_string(b, s->original_command);
-    if (error != OK) {
-        return error;
-    }
-    
-    error = put_u16(b, s->mode);
-    if (error != OK) {
-        return error;
-    }
-    
-    error = put_u8(b, s->has_artifact);
-    if (error != OK) {
-        return error;
-    }
-    
-    if (s->has_artifact) {
-        Err error = put_artifact(b, &s->artifact);
-        if (error != OK) {
-            return error;
-        }
-    }
-    error = put_resource(b, s->resources);
-    if (error != OK) {
-        return error;
-    }
-   
-    error = put_u32(b, s->time_seconds);
-    if (error != OK) {
-        return error;
-    }
-    
-    error = put_u8(b, s->base_priority);
-    if (error != OK) {
-        return error;
-    }
-    
-    error = put_u8(b, s->preemptible);
-    if (error != OK) {
-        return error;
-    }
-    
-    error = put_u64(b, s->group_id);
-    if (error != OK) {
-        return error;
-    }
-    
-    if (s->dependency_ids.len > PENDING_CAPACITY) {
-        return LIMIT_ERROR;
-    }
-    error = put_u32(b, (uint32_t)s->dependency_ids.len);
-    if (error != OK) {
-        return error;
-    }
-    
-    for (size_t i = 0; i < s->dependency_ids.len; i++) {
-        error = put_u64(b, s->dependency_ids.data[i]);
-        if (error != OK) {
-            return error;
-        }
-    }
-    return OK;
+// sends the settings needed to start a job on the worker
+Err put_spec(Buffer *b, const JobSpec *s){
+    Err e = put_string(b, s->original_command);
+    if(e == OK) e = put_u16(b, s->mode);
+    if(e == OK) e = put_u64(b, s->resources.ram_bytes);
+    if(e == OK) e = put_u32(b, s->time_seconds);
+    if(e == OK && s->mode == MODE_FILE) e = put_artifact(b, &s->artifact);
+    return e;
 }
 
-Err get_spec(Reader *r, JobSpec *s)
-{
+// reads the startup settings including the executable details for a file job
+Err get_spec(Reader *r, JobSpec *s){
     JobSpec x = {0};
-    uint8_t present = 0, preemptible = 0;
     Err e = get_string(r, &x.original_command, MAX_PATH_BYTES - 1);
-    if (e != OK) {
+    if(e != OK){
         return e;
     }
     x.mode = (ExecutionMode)get_u16(r);
-    present = get_u8(r);
-    if (present > 1) {
-        r->error = PROTOCOL_ERROR;
-    }
-    x.has_artifact = present != 0;
-    if (x.has_artifact && get_artifact(r, &x.artifact) != OK) {
-        goto bad;
-    }
-    x.resources = get_resource(r);
+    x.resources.ram_bytes = get_u64(r);
     x.time_seconds = get_u32(r);
-    x.base_priority = get_u8(r);
-    preemptible = get_u8(r);
-    x.preemptible = preemptible != 0;
-    x.group_id = get_u64(r);
-    uint32_t n = get_u32(r);
-    if (n > PENDING_CAPACITY || preemptible > 1 || (x.mode != MODE_FILE && x.mode != MODE_DIRECT) ||!x.resources.cores || !x.resources.ram_bytes || !x.time_seconds || x.base_priority < 1 ||
-        x.base_priority > 3) {
+    if(!*x.original_command || !x.resources.ram_bytes || !x.time_seconds ||
+       (x.mode != MODE_FILE && x.mode != MODE_DIRECT)){
         r->error = PROTOCOL_ERROR;
     }
-    if (r->error != OK) {
-        goto bad;
+    if(r->error == OK && x.mode == MODE_FILE){
+        get_artifact(r, &x.artifact);
     }
-    for (uint32_t i = 0; i < n; i++) {
-        if (ids_push(&x.dependency_ids, get_u64(r)) != OK) {
-            r->error = IO_ERROR;
-            goto bad;
-        }
-    }
-    if (r->error != OK) {
-        goto bad;
+    if(r->error != OK){
+        job_spec_free(&x);
+        return r->error;
     }
     *s = x;
     return OK;
-bad:
-    job_spec_free(&x);
-    return r->error == OK ? PROTOCOL_ERROR : r->error;
 }
 
-Err put_telemetry(Buffer *b, const Telemetry *t)
-{
-    Err error = put_run(b, t->run);
-    if (error != OK) {
-        return error;
-    }
-    
-    error = put_u32(b, t->valid_mask);
-    if (error != OK) {
-        return error;
-    }
-    
-    error = put_u64(b, t->rss_bytes);
-    if (error != OK) {
-        return error;
-    }
-    
-    error = put_u64(b, t->peak_rss_bytes);
-    if (error != OK) {
-        return error;
-    }
-    
-    error = put_u64(b, t->faults);
-    if (error != OK) {
-        return error;
-    }
-    
-    error = put_u64(b, t->cpu_us);
-    if (error != OK) {
-        return error;
-    }
-    
-    return put_u64(b, t->sample_seq);
+Err put_telemetry(Buffer *b, const Telemetry *t){
+    Err e = put_run(b, t->run);
+    if(e == OK) e = put_u32(b, t->valid_mask);
+    if(e == OK) e = put_u64(b, t->rss_bytes);
+    if(e == OK) e = put_u64(b, t->peak_rss_bytes);
+    if(e == OK) e = put_u64(b, t->faults);
+    if(e == OK) e = put_u64(b, t->cpu_us);
+    return e == OK ? put_u64(b, t->sample_seq) : e;
 }
+
 Telemetry get_telemetry(Reader *r)
 {
     Telemetry x = {0};
@@ -567,53 +425,18 @@ Telemetry get_telemetry(Reader *r)
     return x;
 }
 
+// sends the outcome after all the output for this run
 Err put_result(Buffer *b, const RunResult *x){
-    Err error = put_run(b, x->run);
-    if (error != OK) {
-        return error;
-    }
-    
-     error = put_u16(b, x->intent);
-    if (error != OK) {
-        return error;
-    }
-    
-     error = put_u16(b, x->exit_kind);
-    if (error != OK) {
-        return error;
-    }
-    
-     error = put_u32(b, (uint32_t)x->exit_code);
-    if (error != OK) {
-        return error;
-    }
-    
-     error = put_u32(b, (uint32_t)x->signal);
-    if (error != OK) {
-        return error;
-    }
-    
-     error = put_u16(b, x->setup_stage);
-    if (error != OK) {
-        return error;
-    }
-    
-     error = put_u32(b, (uint32_t)x->os_errno);
-    if (error != OK) {
-        return error;
-    }
-    
-     error = put_telemetry(b, &x->final_usage);
-    if (error != OK) {
-        return error;
-    }
-    
-     error = put_u64(b, x->final_output_offset);
-    if (error != OK) {
-        return error;
-    }
-    
-    return put_u64(b, x->final_checkpoint_seq);
+    Err e = put_run(b, x->run);
+    if(e == OK) e = put_u16(b, x->intent);
+    if(e == OK) e = put_u16(b, x->exit_kind);
+    if(e == OK) e = put_u32(b, (uint32_t)x->exit_code);
+    if(e == OK) e = put_u32(b, (uint32_t)x->signal);
+    if(e == OK) e = put_u16(b, x->setup_stage);
+    if(e == OK) e = put_u32(b, (uint32_t)x->os_errno);
+    Telemetry usage = x->final_usage;
+    usage.run = x->run;
+    return e == OK ? put_telemetry(b, &usage) : e;
 }
 
 RunResult get_result(Reader *r){
@@ -626,9 +449,7 @@ RunResult get_result(Reader *r){
     x.setup_stage = get_u16(r);
     x.os_errno = (int32_t)get_u32(r);
     x.final_usage = get_telemetry(r);
-    x.final_output_offset = get_u64(r);
-    x.final_checkpoint_seq = get_u64(r);
-    if (x.intent > SHUTDOWN || x.exit_kind < EXIT_NORMAL || x.exit_kind > EXIT_SETUP ||
+    if (x.intent < STOP_NONE || x.intent > SHUTDOWN || x.exit_kind < EXIT_NORMAL || x.exit_kind > EXIT_SETUP ||
         !run_equal(x.run, x.final_usage.run)) {
         r->error = PROTOCOL_ERROR;
     }

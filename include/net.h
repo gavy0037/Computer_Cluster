@@ -13,25 +13,18 @@ typedef enum{
     TX_DATA,
 } TxClass;
 
-typedef struct TxItem { // TxItem -> Transition Item, stores the information for the item that we are currently sending, it is basically a node for a linked list: the raw bytes, how much has been sent, a linked list next pointer
-    Buffer bytes;
-    size_t sent;
-    struct TxItem *next;
-} TxItem;
-
 struct Connection {
-    int fd; // the file descriptor
-    size_t queued_bytes, limit; // these are when we have to send something but the socket is not sending the message at the speed we want so it gets queued, and limit is the max bytes that can be queued
-
-    bool closed , connecting;
+    int fd;
+    size_t limit; // max bytes waiting to be sent
+    bool closed, connecting;
     FrameDecoder decoder;
-    TxItem *head[2] , *tail[2] , *active; // active is the current item being sent
+    Buffer output; // frames waiting in the order they were queued
+    size_t sent; // bytes already sent from output
 };
 
 typedef Err (*FrameHandler)(void *context , Connection *c , Frame *frame); // A frame handler function signature, so that i can the name framehandler it self to handler frame recieved by the different types(sched, worker and client)
 
 Err fd_nonblocking_cloexec(int fd); // cloexec means close on exec, this function just adds non blocking and close on exec flags
-Err random_bytes(void *out, size_t n);
 Err tcp_listen(uint16_t port, int *out);
 Err tcp_connect(Endpoint address , Connection *out, size_t limit);
 void connection_init(Connection *c, int fd, size_t limit);

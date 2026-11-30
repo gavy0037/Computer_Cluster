@@ -1,5 +1,5 @@
-#include "../../include/discovery.h"
-#include "../../include/time.h"
+#include "discovery.h"
+#include "time.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -7,8 +7,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <errno.h>
+#include <stdio.h>
+#include <poll.h>
 
-Err udp_open(uint16_t port, bool responder, int *out){
+#define DISCOVERY_MAGIC "OSN_CLUSTER_V1"
+
+static Err udp_open(uint16_t port, bool responder, int *out){
     int fd = socket(AF_INET, SOCK_DGRAM, 0), one = 1;
     if(fd < 0){
         return IO_ERROR;
@@ -38,19 +42,23 @@ Err udp_open(uint16_t port, bool responder, int *out){
     return OK;
     
 }
+// opens the scheduler socket that answers discovery requests
 Err discovery_responder_open(uint16_t port, int *out){
     return udp_open(port, true, out);
 }
 
 
-void broadcast_request(Discovery *d){
-    uint8_t bytes[24] = {'W', 'H', 'O', 'S', 0, 1, 0, 1};
-    memcpy(bytes + 8, d->nonce.bytes, 16);
+// sends to the local machine and the broadcast addresses used by the active interfaces
+static void broadcast_request(int fd, uint16_t port){
+    const char bytes[] = DISCOVERY_MAGIC;
     struct sockaddr_in dst;
     dst.sin_family =AF_INET;
-    dst.sin_port = htons(d->port);
+    dst.sin_port = htons(port);
     dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-    sendto(d->fd, bytes, sizeof(bytes), 0, (struct sockaddr *)&dst, sizeof(dst));
+    sendto(fd, bytes, sizeof bytes - 1, 0, (struct sockaddr *)&dst, sizeof(dst));
+
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sendto(fd, bytes, sizeof bytes - 1, 0, (struct sockaddr *)&dst, sizeof dst);
 
     struct ifaddrs *all = NULL;
     if (getifaddrs(&all) < 0) {
@@ -61,120 +69,71 @@ void broadcast_request(Discovery *d){
             continue;
         }
         dst = *(struct sockaddr_in *)p->ifa_broadaddr;
-        dst.sin_port = htons(d->port);
-        sendto(d->fd, bytes, sizeof(bytes), 0, (struct sockaddr *)&dst, sizeof(dst));
+        dst.sin_port = htons(port);
+        sendto(fd, bytes, sizeof bytes - 1, 0, (struct sockaddr *)&dst, sizeof(dst));
     }
     freeifaddrs(all);
 }
 
-void discovery_tick(Discovery *d, uint64_t now){
-    if(d->done || now < d->deadline){
-        return;
+// discovers an address in three attempts,out gets the fallback only after discovery fails
+Err find_scheduler(uint16_t port, const Endpoint *fallback, Endpoint *out){
+    int fd;
+    Err e = udp_open(port, false, &fd);
+    if(e != OK){
+        return e;
     }
-
-    if(d->attempts < DISCOVERY_ATTEMPTS){
-        d->attempts++;
-        d->deadline = deadline_after(now , 2*NS_PER_SECOND);
-        broadcast_request(d);
-        return;
-    }
-
-    d->done = true;
-    if(d->has_fallback){
-        d->answer = d->fallback;
-        d->result = OK;
-    }else d->result = NOT_FOUND;
-}
-
-Err discovery_recieve(Discovery *d , uint8_t *data , size_t len , Endpoint *source ){
-    if(d->done){
-        return d->result;
-    }
-    if(len != 42 || memcmp(data, "WHOS", 4) || data[4] || data[5] != 1 || data[6] || data[7] != 2 || memcmp(data + 8, d->nonce.bytes, 16)) {
-        return PENDING;
-    }
-    uint16_t port = (uint16_t)((uint16_t)data[24] << 8 | data[25]);
-    if(!port){
-        return PENDING;
-    }
-    d->answer = *source;
-    d->answer.port = port;
-    d->done = true;
-    d->found_by_udp = true;
-    d->result = OK;
-    return OK;
-}
-
-Err discovery_result(Discovery *d , Endpoint *out){
-    if(!d->done){
-        return PENDING;
-    }
-    if(d->result == OK){
-        *out = d->answer;
-    }
-    return d->result;
-}
-
-void discovery_close(Discovery *d){
-    if(d->fd >= 0){
-        close(d->fd);
-    }
-    d->fd = -1;
-}
-
-Err discovery_socket_recieve(Discovery *d){
-    for(int i = 0; i < 16; i++){
-        uint8_t bytes[512];
-        struct sockaddr_in a;
-        socklen_t length = sizeof(a);
-        ssize_t n = recvfrom(d->fd, bytes, sizeof bytes, 0, (struct sockaddr *)&a, &length);
-        if(n < 0 && errno == EINTR){
-            continue;
-        }
-        if(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)){
-            return PENDING;
-        }
-        if(n < 0){
+    for(unsigned attempt = 0; attempt < DISCOVERY_ATTEMPTS; attempt++){
+        broadcast_request(fd, port);
+        uint64_t now;
+        if(monotonic_now(&now) != OK){
+            close(fd);
             return IO_ERROR;
         }
-        Endpoint ep ;
-        ep.port = ntohs(a.sin_port);
-        if(!inet_ntop(AF_INET, &a.sin_addr, ep.ip, sizeof ep.ip)){
-            continue;
-        }
-        Err e = discovery_recieve(d, bytes, (size_t)n, &ep);
-        if(e == OK){
-            return OK;
+        uint64_t deadline = deadline_after(now, 2 * NS_PER_SECOND);
+        while(now < deadline){
+            struct pollfd socket = {.fd = fd, .events = POLLIN};
+            int ready = poll(&socket, 1, (int)((deadline - now + NS_PER_MS - 1) / NS_PER_MS));
+            if(ready < 0 && errno != EINTR){
+                close(fd);
+                return IO_ERROR;
+            }
+            if(ready > 0 && (socket.revents & POLLIN)){
+                char reply[64];
+                struct sockaddr_in source;
+                socklen_t length = sizeof source;
+                ssize_t n = recvfrom(fd, reply, sizeof reply - 1, 0,
+                                     (struct sockaddr *)&source, &length);
+                if(n > 0 && !memchr(reply, 0, (size_t)n)){
+                    reply[n] = 0;
+                    unsigned tcp_port;
+                    int consumed = 0;
+                    if(sscanf(reply, DISCOVERY_MAGIC " %u%n", &tcp_port, &consumed) == 1 &&
+                       consumed == n && tcp_port && tcp_port <= UINT16_MAX &&
+                       inet_ntop(AF_INET, &source.sin_addr, out->ip, sizeof out->ip)){
+                        out->port = (uint16_t)tcp_port;
+                        close(fd);
+                        return OK;
+                    }
+                }
+            }
+            if(monotonic_now(&now) != OK){
+                close(fd);
+                return IO_ERROR;
+            }
         }
     }
-    return PENDING;
-}
-
-Err discovery_begin(Discovery *d , uint16_t port , Endpoint *fallback , uint64_t now){
-    *d = (Discovery){.fd = -1 , .port = port , .result = PENDING};
+    close(fd);
     if(fallback){
-        d->fallback = *fallback;
-        d->has_fallback = true;
+        *out = *fallback;
+        return OK_ALREADY;
     }
-
-    if(udp_open(port , false , &d->fd) != OK){
-        return IO_ERROR;
-    }
-
-    if(random_bytes(d->nonce.bytes , 16) != OK){
-        discovery_close(d);
-        return IO_ERROR;
-    }
-
-    d->attempts = 1;
-    d->deadline = deadline_after(now , 2*NS_PER_SECOND);
-    broadcast_request(d);
-    return OK;
+    return NOT_FOUND;
 }
 
-Err discovery_respond(int fd, uint16_t tcp_port, Token epoch){
+// answers a bounded batch of requests with the scheduler tcp port
+Err discovery_respond(int fd, uint16_t tcp_port){
     for(int i = 0; i < 16; i++){
-        uint8_t p[512], reply[42] = {'W', 'H', 'O', 'S', 0, 1, 0, 2};
+        char p[64], reply[64];
         struct sockaddr_in source;
         socklen_t n = sizeof source;
         ssize_t got = recvfrom(fd, p, sizeof(p), 0, (struct sockaddr *)&source, &n);
@@ -187,14 +146,12 @@ Err discovery_respond(int fd, uint16_t tcp_port, Token epoch){
         if (got < 0) {
             return IO_ERROR;
         }
-        if (got != 24 || memcmp(p, "WHOS", 4) || p[4] || p[5] != 1 || p[6] || p[7] != 1) {
+        if(got != (ssize_t)(sizeof DISCOVERY_MAGIC - 1) ||
+           memcmp(p, DISCOVERY_MAGIC, sizeof DISCOVERY_MAGIC - 1)){
             continue;
         }
-        memcpy(reply + 8, p + 8, 16);
-        reply[24] = (uint8_t)(tcp_port >> 8);
-        reply[25] = (uint8_t)tcp_port;
-        memcpy(reply + 26, epoch.bytes, 16);
-        ssize_t sent = sendto(fd, reply, sizeof(reply), 0, (struct sockaddr *)&source, n);
+        int length = snprintf(reply, sizeof reply, DISCOVERY_MAGIC " %u", (unsigned)tcp_port);
+        ssize_t sent = sendto(fd, reply, (size_t)length, 0, (struct sockaddr *)&source, n);
         if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             return IO_ERROR;
         }

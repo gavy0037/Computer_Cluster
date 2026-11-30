@@ -4,7 +4,6 @@
 
 typedef struct { // this is for sending the message, it's a message frame
     uint16_t type;
-    uint64_t request_id, stream_id;
     Buffer payload;
 } Frame;
 
@@ -17,7 +16,7 @@ typedef struct { // this is for reading and decoding the bytes of the message
 } Reader;
 
 typedef struct { // this is for reaciving the incoming tcp bytes frame and saving them
-    uint8_t header[32]; // stores the header of the incoming message
+    uint8_t header[8]; // stores the header of the incoming message
     size_t header_used, body_used; // varaibles to help read the incoming message
     Frame pending; // the frame we are trying to build
     uint32_t expected; // the length of the payload that is announced in the header, which is expected
@@ -63,33 +62,24 @@ typedef enum {
     DEPART_ACK = 35,        // Scheduler confirms clean worker departure
 
     // Run staging & execution lifecycle
-    PREPARE = 40,           // Scheduler reserves resources on a worker for a run
-    PREPARE_ACCEPT = 41,    // Worker accepts reservation and begins staging
+    ASSIGN = 40,            // Scheduler assigns a run and its execution settings
     PROGRAM_REF = 42,       // Scheduler sends executable hash/size metadata to worker
     CACHE_MISS = 43,        // Worker reports executable is not in its local cache
-    PREPARED = 44,          // Worker confirms executable is staged and ready to run
-    START = 45,             // Scheduler instructs worker to launch the prepared run
     STARTED = 46,           // Worker confirms child process has started
     STOP = 47,              // Scheduler asks worker to stop a running job
-    STOP_ACCEPT = 48,       // Worker acknowledges stop request
     RESULT = 49,            // Worker reports final exit status and usage for a run
 
     // Blob transfers & run output
     BLOB_BEGIN = 50,        // Start a binary transfer stream (executable or checkpoint)
     BLOB_CHUNK = 51,        // One bounded data chunk of a blob transfer
     BLOB_END = 52,          // End of a blob transfer with final size/hash check
-    BLOB_ACK = 53,          // Receiver confirms blob was validated and stored
     OUTPUT = 54,            // Worker streams stdout/stderr bytes from a running job
-    RUN_DATA_END = 55,      // Worker marks end of all output/checkpoint data for a run
-    RESULT_ACK = 56,        // Scheduler confirms receipt of final run result
 
     // Cache inventory sync & edge cases
     CACHE_BEGIN = 57,       // Worker starts advertising its local cache inventory
     CACHE_ITEMS = 58,       // Batch of cached executable digests
     CACHE_END = 59,         // Worker finishes sending cache inventory
     CACHE_APPLIED = 60,     // Scheduler confirms cache inventory update was applied
-    PREPARE_DEFER = 61,     // Worker defers a prepare request (e.g., temporarily busy)
-    PREPARE_ABORT = 62,     // Scheduler or worker aborts an in-progress prepare
     RUN_BOUNDARY = 63,      // Marks transition between consecutive runs in a job's log stream
     LOG_GAP = 64            // Indicates dropped or truncated log bytes in a stream
 } MessageType;
@@ -120,6 +110,7 @@ RunKey get_run(Reader *r);
 
 Err put_artifact(Buffer *b, const ArtifactRef *a);
 Err get_artifact(Reader *r, ArtifactRef *a);
+// worker assignment fields from the scheduler job spec
 Err put_spec(Buffer *b, const JobSpec *s);
 Err get_spec(Reader *r, JobSpec *s);
 Err put_telemetry(Buffer *b, const Telemetry *t);
