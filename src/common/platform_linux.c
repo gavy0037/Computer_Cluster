@@ -102,7 +102,6 @@ Err platform_sample(pid_t pid, Telemetry *out)
         (cpu / (uint64_t)ticks) * 1000000 + (cpu % (uint64_t)ticks) * 1000000 / (uint64_t)ticks;
     out->valid_mask = VALID_RSS | VALID_PEAK | VALID_FAULTS | VALID_CPU;
 
-    out->sample_seq++;
     return OK;
 }
 

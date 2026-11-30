@@ -405,8 +405,7 @@ Err put_telemetry(Buffer *b, const Telemetry *t){
     if(e == OK) e = put_u64(b, t->rss_bytes);
     if(e == OK) e = put_u64(b, t->peak_rss_bytes);
     if(e == OK) e = put_u64(b, t->faults);
-    if(e == OK) e = put_u64(b, t->cpu_us);
-    return e == OK ? put_u64(b, t->sample_seq) : e;
+    return e == OK ? put_u64(b, t->cpu_us) : e;
 }
 
 Telemetry get_telemetry(Reader *r)
@@ -418,7 +417,6 @@ Telemetry get_telemetry(Reader *r)
     x.peak_rss_bytes = get_u64(r);
     x.faults = get_u64(r);
     x.cpu_us = get_u64(r);
-    x.sample_seq = get_u64(r);
     if (x.valid_mask & ~15u) {
         r->error = PROTOCOL_ERROR;
     }

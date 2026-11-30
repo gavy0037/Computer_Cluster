@@ -29,7 +29,6 @@ typedef enum {
     WORKER_REGISTER = 3,    // Worker registers its identity and capacity
     REGISTER_OK = 4,        // Scheduler confirms worker registration
     MSG_ERROR = 7,          // Error response for a failed request or protocol issue
-    SESSION_CLOSE = 8,      // Cleanly close an active session
 
     // Client queries & job control
     NODES_REQ = 10,         // Client requests list of connected workers
@@ -55,15 +54,11 @@ typedef enum {
 
     // Worker health & membership
     HEARTBEAT = 30,         // Worker reports liveness, load, and running-job telemetry
-    HEARTBEAT_ACK = 31,     // Scheduler acknowledges worker heartbeat
-    DRAIN_BEGIN = 32,       // Scheduler tells worker to stop accepting new work and drain
-    DRAIN_ACK = 33,         // Worker acknowledges drain request
+    DRAIN_BEGIN = 32,       // Worker tells the scheduler it has started draining
     DRAIN_DONE = 34,        // Worker reports all active runs have finished draining
-    DEPART_ACK = 35,        // Scheduler confirms clean worker departure
 
     // Run staging & execution lifecycle
     ASSIGN = 40,            // Scheduler assigns a run and its execution settings
-    PROGRAM_REF = 42,       // Scheduler sends executable hash/size metadata to worker
     CACHE_MISS = 43,        // Worker reports executable is not in its local cache
     STARTED = 46,           // Worker confirms child process has started
     STOP = 47,              // Scheduler asks worker to stop a running job
@@ -79,9 +74,6 @@ typedef enum {
     CACHE_BEGIN = 57,       // Worker starts advertising its local cache inventory
     CACHE_ITEMS = 58,       // Batch of cached executable digests
     CACHE_END = 59,         // Worker finishes sending cache inventory
-    CACHE_APPLIED = 60,     // Scheduler confirms cache inventory update was applied
-    RUN_BOUNDARY = 63,      // Marks transition between consecutive runs in a job's log stream
-    LOG_GAP = 64            // Indicates dropped or truncated log bytes in a stream
 } MessageType;
 // We have written all these put and get functions so that we have a agremment on using big/small endian, here we are using big endian
 
