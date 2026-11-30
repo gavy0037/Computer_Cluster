@@ -10,8 +10,15 @@
 
 typedef struct Job Job;
 typedef struct WorkerRecord WorkerRecord;
+typedef struct Template Template;
 typedef struct RunReceipt RunReceipt;
+typedef struct PendingAdmission PendingAdmission;
 typedef uint64_t ArtifactId;
+
+typedef struct {
+    ClientInstance instance; // token identifying the connected client instance
+    char username[USERNAME_BYTES]; // username owning this client session
+} ClientKey;
 
 typedef struct{
     uint64_t begin, end; // logical output offsets across runs
@@ -28,6 +35,13 @@ typedef enum{
     CAUSE_HEARTBEAT,
     CAUSE_RESULT,
 }ScheduleCause;
+
+typedef enum {
+    REQUEUE_LOSS, //worker deid while job was running
+    REQUEUE_PREEMPT, // job was being stopped for highpriority jobs]
+    REQUEUE_MIGRATE, // job is not being retransmitted to another worker
+    REQUEUE_PREPARE // Worker reported busy, during and 
+} RequeueReason;
 
 typedef struct {
     uint64_t id;         // Scheduler-issued identity of one pending admission operation
@@ -77,15 +91,19 @@ typedef struct WorkerRecord{
 
 typedef struct Job {
     JobId id;
+    SubmitSeq submit_seq; // monotonic submission sequence for fifo ordering
+    char owner[USERNAME_BYTES], requester[USERNAME_BYTES]; // owning user and current requester
     JobSpec spec;
     JobState state;
     RunPhase phase;
     RunKey run;
     RunReceipt *receipt;
+    uint32_t attempt; // failure retry attempt counter
     WorkerRecord *worker;
     JobId hold_trigger; // it is zero if there is not triggered job, so while this is non zero, scheduler won't dispatch it
     bool claim_pending , terminal_processed; // if this is high priority job, this will say if the claim has been made or not
 
+    size_t admission_slot;// index of this job in the admission's array
     bool reservation , returned , cancel_requested , counted_running;
     // reservaton - that this job owns resources of worker or not
     // if this job has returned
@@ -112,6 +130,24 @@ typedef struct Job {
 
 } Job;
 
+struct Template {
+    TemplateId id; // assigned recurring template id
+    char owner[USERNAME_BYTES]; // user owning template
+    ArtifactId artifact_id; // stored executable snapshot id
+};
+
+struct PendingAdmission {
+    AdmissionTicket ticket; // ticket matching async disk snapshot to this request
+    ClientKey client; // originating client session
+    SubmitRequest request; // owned parsed submission request
+    IdVector dependencies; // resolved concrete prerequisite job ids
+    size_t slot; // reserved admission capacity slot
+    char resolved[MAX_PATH_BYTES]; // resolved executable path
+    bool snapshot_ready; // true once async file snapshot has returned
+    ArtifactResult snapshot; // returned snapshot result
+    struct PendingAdmission *next;
+};
+
 typedef struct RunReceipt{
     RunKey run; // the job and run this receipt belongs to
     WorkerRecord *worker; // the worker that ran it
@@ -124,6 +160,8 @@ typedef struct Scheduler{
     WorkerRecord **workers; // pointers to the scheduler's workers
     size_t job_count, job_cap; // this is for job array
     size_t worker_count, worker_cap; // this is for worker array
+    bool admission_used[PENDING_CAPACITY]; // bitmap of occupied pending admission slots
+    bool priority, stopping; // priority scheduling policy enabled and shutdown flags
     RunReceipt *receipts; // list of execution receipts
 
     uint64_t next_job, next_worker, next_run, next_template, next_stream, next_ticket, next_event;
@@ -152,7 +190,10 @@ void claim_abort(Scheduler *s, WorkerRecord *w);
 
 Err reserve_run(Scheduler *s, JobId id, WorkerId worker, uint64_t now, RunKey *out);
 void release_run(Scheduler *s, Job *j);
+
+Err admission_slot(Scheduler *s, size_t *out);
 void admission_release(Scheduler *s, Job *j);
+Err admission_return(Scheduler *s, JobId id, RequeueReason reason, uint64_t now);
 
 void schedule_request(Scheduler *s, ScheduleCause cause);
 
