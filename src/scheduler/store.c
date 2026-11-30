@@ -99,6 +99,8 @@ Err reserve_run(Scheduler *s, JobId id, WorkerId worker, uint64_t now, RunKey *o
         j->id,
         ++s->next_run
     };
+    j->received_run_output = 0;
+    j->have_data_end = false;
     j->telemetry = (Telemetry){
         .run = j->run
     };

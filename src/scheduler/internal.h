@@ -10,6 +10,7 @@
 
 typedef struct Job Job;
 typedef struct WorkerRecord WorkerRecord;
+typedef struct Peer Peer;
 typedef struct PendingAdmission PendingAdmission;
 typedef uint64_t ArtifactId;
 
@@ -23,6 +24,28 @@ typedef struct{
     size_t start, length;
     uint64_t begin, end; // logical output offsets across runs
 } OutputTail;
+
+struct Peer {
+    Connection io; // Underlying socket/FD, read/write buffers, and framing state
+};
+typedef struct {
+    Peer *peer;              // Borrowed pointer to the receiving client connection
+    JobId job;               // Target job being observed
+    StreamId stream;         // Which output stream is subscribed
+    RequestId request;       // Request ID that initiated this subscription (correlates replies)
+    RequestId end_request;   // Request ID that cancelled/closed the subscription (0 if not explicitly ended)
+    uint64_t cursor;         // Current byte offset delivered to the peer so far
+    uint64_t end;            // Upper byte boundary to stop at (for bounded/non-follow reads)
+    uint64_t snapshot_start; // Starting byte offset of the buffered `snapshot` slice
+    RunId run_seen;          // Last execution run ID observed (detects job restarts/reruns)
+    JobState initial_state;  // Job lifecycle state captured when the subscription began
+    Buffer snapshot;         // Owns the initial copy of the retained output
+    bool follow;             // True to keep streaming live bytes as the job produces them; false for historical read only
+    bool begin_sent;         // True once the initial stream-begin header frame has been queued/sent
+    bool closing;            // True when teardown is in progress (draining remaining bytes/footer before closing)
+    bool done;               // True once all bytes and terminal frames have been sent and the subscription is finished
+    char footer[128];        // Fixed-size buffer for the terminal summary/status line sent on stream completion
+} Subscription;
 
 typedef enum{ 
     CAUSE_TIMER,
@@ -112,6 +135,8 @@ struct Scheduler {
     WorkerRecord **workers; // pointers to the scheduler's workers
     size_t job_count, job_cap; // this is for job array
     size_t worker_count, worker_cap; // this is for worker array
+    Subscription *subscriptions;
+    size_t subscription_count, subscription_cap;
     size_t pending_count; // submissions and jobs using pending queue capacity
     bool priority, stopping; // priority scheduling policy enabled and shutdown flags
     PendingAdmission *pending;
@@ -154,5 +179,10 @@ Err artifact_retain(ArtifactService *a, ArtifactId id);
 void artifact_release(ArtifactService *a, ArtifactId id);
 Err output_append(Scheduler *, RunKey, uint64_t, const uint8_t *, size_t);
 Err checkpoint_accept(Scheduler *, RunKey, uint64_t, const uint8_t *, size_t, uint64_t);
+Err subscribe_logs(Scheduler *s, ClientKey who, JobId id, RequestId request, StreamId *out);
+Err unsubscribe_logs(Scheduler *s, ClientKey who, StreamId stream);
+void subscriptions_remove_peer(Scheduler *s, Peer *p);
+Peer *client_peer(Scheduler *s, ClientKey who);
+Err scheduler_send(Peer *p, uint16_t type, RequestId request, StreamId stream, Buffer *b);
 
 #endif

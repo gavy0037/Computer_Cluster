@@ -11,6 +11,7 @@ typedef uint64_t JobId;
 typedef uint64_t WorkerId;
 typedef uint64_t TemplateId;
 typedef uint64_t RunId;
+typedef uint64_t RequestId;
 typedef uint64_t StreamId;
 typedef uint64_t SubmitSeq;
 typedef struct Cache Cache;
