@@ -1,6 +1,7 @@
 #include "internal.h"
 #include <stdlib.h>
 
+// adds item to the pointer array,grows it if needed and gives the updated array back in out
 Err store_pointer(void *items, size_t *len, size_t *cap, void *item, void **out){
     void **values = items;
     if(*len == *cap){
@@ -20,6 +21,7 @@ Err store_pointer(void *items, size_t *len, size_t *cap, void *item, void **out)
     return OK;
 }
 
+// uses the job id to look up its place in the scheduler job array
 Job *job_find(const Scheduler *s, JobId id){
     if(!id || id > s->job_count){
         return NULL;
@@ -28,6 +30,7 @@ Job *job_find(const Scheduler *s, JobId id){
     return j->id == id ? j : NULL;
 }
 
+// goes through the workers to find the one with this id
 WorkerRecord *worker_find(const Scheduler *s, WorkerId id){
     for(size_t i = 0; i < s->worker_count; i++){
         if(s->workers[i]->id == id){
@@ -37,6 +40,7 @@ WorkerRecord *worker_find(const Scheduler *s, WorkerId id){
     return NULL;
 }
 
+// adds the job to the scheduler and saves the updated job array
 Err store_job(Scheduler *s, Job *j){
     void *next = s->jobs;
     Err e = store_pointer(s->jobs, &s->job_count, &s->job_cap, j, &next);
@@ -46,10 +50,12 @@ Err store_job(Scheduler *s, Job *j){
     return e;
 }
 
+// checks if the free cores,ram and gpus are enough for what the job needs
 bool resources_fit(Resource free, Resource need){
     return free.cores >= need.cores && free.ram_bytes >= need.ram_bytes && free.gpus >= need.gpus;
 }
 
+// returns whats still free on the worker after subtracting the resources already held
 Resource worker_free(const WorkerRecord *w){
     if(!resources_fit(w->capacity, w->held)){
         return (Resource){0};
@@ -57,6 +63,7 @@ Resource worker_free(const WorkerRecord *w){
     return (Resource){w->capacity.cores - w->held.cores, w->capacity.ram_bytes - w->held.ram_bytes, w->capacity.gpus - w->held.gpus};
 }
 
+// holds resources for job id on this worker and puts the new run key in out
 Err reserve_run(Scheduler *s, JobId id, WorkerId worker, uint64_t now, RunKey *out){
     Job *j = job_find(s, id);
     WorkerRecord *w = worker_find(s, worker);
@@ -103,6 +110,7 @@ Err reserve_run(Scheduler *s, JobId id, WorkerId worker, uint64_t now, RunKey *o
     return OK;
 }
 
+// gives back the resources held by the run and drops its executable reference once
 void release_run(Scheduler *s, Job *j){
     if(!j->reservation){
         return;

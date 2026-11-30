@@ -143,6 +143,9 @@ void request_reply(Scheduler *s, ClientKey client, uint16_t type, Err code, Erro
 
 void schedule_request(Scheduler *s, ScheduleCause cause);
 void job_transition(Scheduler *s, Job *j, JobState state, const char *reason, uint64_t now);
+Err job_started(Scheduler *s, WorkerId worker, RunKey run, uint64_t now);
+Err job_result(Scheduler *s, WorkerId worker, const RunResult *result, uint64_t now);
+void scheduler_event(Scheduler *s, Job *j, JobState previous, const char *reason);
 
 Err artifact_retain(ArtifactService *a, ArtifactId id);
 void artifact_release(ArtifactService *a, ArtifactId id);

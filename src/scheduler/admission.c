@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+// takes the job out of the pending count if it still has a place in the queue
 void admission_release(Scheduler *s, Job *j){
     if(j->pending){
         j->pending = false;
@@ -10,7 +11,7 @@ void admission_release(Scheduler *s, Job *j){
     }
 }
 
-// requeues a job after internal failure like worker loss or preemption without counting as user failure
+// puts the job with this id back in the queue even if its full,reason says why it came back
 Err admission_return(Scheduler *s, JobId id, RequeueReason reason, uint64_t now){
     Job *j = job_find(s, id);
     if(!j){
@@ -42,6 +43,7 @@ Err admission_return(Scheduler *s, JobId id, RequeueReason reason, uint64_t now)
     return OK;
 }
 
+// checks if theres room for the request and starts file work,out gets the ticket used to match the result
 Err admission_begin(Scheduler *s, ClientKey client, const SubmitRequest *request,
                     uint64_t now, AdmissionTicket *out){
     (void)now;
@@ -96,6 +98,7 @@ bad:
     return e;
 }
 
+// makes a queued job from the pending request,takes ownership of spec and puts the new job in out
 static Err submitted_job(Scheduler *s, PendingAdmission *p, JobSpec *spec,
                          ArtifactId artifact, uint64_t now, Job **out){
     if(s->next_job == UINT64_MAX){
@@ -125,6 +128,7 @@ static Err submitted_job(Scheduler *s, PendingAdmission *p, JobSpec *spec,
     return OK;
 }
 
+// matches the file result to its ticket,queues the job on success and replies to the client
 void admission_complete(Scheduler *s, AdmissionTicket ticket, const ArtifactResult *result,
                         uint64_t now){
     // the file worker returns results in submission order
