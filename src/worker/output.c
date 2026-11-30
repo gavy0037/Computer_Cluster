@@ -25,3 +25,32 @@ Err output_open(OutputReader *r, const char *directory)
     r->fd = fd;
     return OK;
 }
+
+Err output_read(OutputReader *r, Buffer *out)
+{
+    uint8_t bytes[TRANSFER_CHUNK_BYTES];
+    ssize_t n;
+    do {
+        n = pread(r->fd, bytes, sizeof bytes, (off_t)r->offset);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        return IO_ERROR;
+    }
+    if (!n) {
+        return WOULD_BLOCK;
+    }
+    return buffer_append(out, bytes, (size_t)n);
+}
+
+void output_commit(OutputReader *r, size_t sent)
+{
+    r->offset += sent;
+}
+
+void output_close(OutputReader *r)
+{
+    if (r->fd >= 0) {
+        close(r->fd);
+    }
+    r->fd = -1;
+}

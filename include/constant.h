@@ -14,6 +14,7 @@
 #define DIGEST_BYTES 32u
 #define TRANSFER_CHUNK_BYTES 8192u
 #define JOB_PROCESS_LIMIT 64u
-
+#define OUTPUT_TAIL_BYTES 65536u
+#define MAX_ATTEMPTS 3u
 
 #endif

@@ -19,6 +19,8 @@ typedef struct {
 } ClientKey;
 
 typedef struct{
+    uint8_t *bytes;
+    size_t start, length;
     uint64_t begin, end; // logical output offsets across runs
 } OutputTail;
 
@@ -87,7 +89,8 @@ struct Job {
     bool owns_artifact , run_owns_artifact;
     OutputTail output;
     Telemetry telemetry;
-
+    bool have_data_end;           // Whether the worker has declared the run's final output/checkpoint boundaries
+    uint64_t received_run_output; // Number of contiguous output bytes received for the current run
     StopReason stop_reason;
     char diagnosis[256] , last_reason[256];
 
@@ -149,5 +152,7 @@ void scheduler_event(Scheduler *s, Job *j, JobState previous, const char *reason
 
 Err artifact_retain(ArtifactService *a, ArtifactId id);
 void artifact_release(ArtifactService *a, ArtifactId id);
+Err output_append(Scheduler *, RunKey, uint64_t, const uint8_t *, size_t);
+Err checkpoint_accept(Scheduler *, RunKey, uint64_t, const uint8_t *, size_t, uint64_t);
 
 #endif
