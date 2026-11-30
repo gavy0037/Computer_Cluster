@@ -13,5 +13,7 @@
 #define USERNAME_BYTES 32u
 #define DIGEST_BYTES 32u
 #define TRANSFER_CHUNK_BYTES 8192u
+#define JOB_PROCESS_LIMIT 64u
+
 
 #endif

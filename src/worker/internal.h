@@ -46,6 +46,26 @@ struct Cache {
 };
 
 typedef struct {
+    int fd;                                 // Open read-only file descriptor for the run's output.log
+} OutputReader;
+
+typedef struct {
+    JobSpec spec;                           // Job specification (command, mode, limits, resources) for this run
+    char cache_source[MAX_PATH_BYTES];      // Path to the cached executable to stage into the run directory
+    char checkpoint_source[MAX_PATH_BYTES]; // Path to an optional checkpoint file to restore before execution
+    char directory[MAX_PATH_BYTES];         // Isolated working directory created for this run
+    char lock_path[MAX_PATH_BYTES];         // Path to the run's lock file
+    pid_t parent_pid;                       // Worker parent PID, used by the child to detect if the parent dies
+    uid_t worker_uid, nobody_uid;           // Worker's UID and unprivileged UID used when dropping privileges
+    gid_t nobody_gid;                       // Unprivileged GID used when dropping privileges
+} RunPreparation;
+
+typedef struct {
+    uint16_t stage;                         // Setup stage (ErrorStage) where child initialization failed before exec
+    int saved_errno;                        // Saved OS errno from the failing setup call
+} ChildError;
+
+typedef struct {
     bool seen;                  // Whether a checkpoint has been observed for this run
     Buffer bytes;               // Owned buffer holding the latest read checkpoint bytes
 } CheckpointReader;
@@ -76,5 +96,9 @@ void cache_abort_receive(Cache *c, StreamId stream);
 void cache_close(Cache *c);
 Err checkpoint_read(CheckpointReader *c, const char *directory, bool force, bool *changed);
 void checkpoint_reader_close(CheckpointReader *c);
+void worker_close_fds_except(int keep);
+Err child_setup_exec(const RunPreparation *p, int error_fd);
+Err output_open(OutputReader *r, const char *directory);
+Err cache_inventory(const Cache *c, DigestVector *out);
 
 #endif
