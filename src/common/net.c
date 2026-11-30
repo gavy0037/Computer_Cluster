@@ -218,3 +218,19 @@ Err connection_service(Connection *c, int events, FrameHandler handle, void *ctx
     }
     return e;
 }
+
+Err send_text(Connection *c, uint16_t type, const char *text){
+    Message m = {.type = type};
+    Err e = put_string(&m.payload, text);
+    if(e == OK) e = net_enqueue(c, &m, TX_CONTROL);
+    frame_free(&m);
+    return e;
+}
+
+Err send_u64(Connection *c, uint16_t type, uint64_t value){
+    Message m = {.type = type};
+    Err e = put_u64(&m.payload, value);
+    if(e == OK) e = net_enqueue(c, &m, TX_CONTROL);
+    frame_free(&m);
+    return e;
+}

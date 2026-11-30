@@ -453,3 +453,46 @@ RunResult get_result(Reader *r){
     }
     return x;
 }
+
+// encodes every submit field so the scheduler can validate it again
+Err put_submit(Buffer *b, const SubmitRequest *r){
+    Err e = put_string(b, r->binary);
+    if(e == OK) e = put_resource(b, r->resources);
+    if(e == OK) e = put_u32(b, r->time_seconds);
+    if(e == OK) e = put_u32(b, r->every_seconds);
+    if(e == OK) e = put_u8(b, r->priority);
+    if(e == OK) e = put_u8(b, r->preemptible);
+    if(e == OK) e = put_u64(b, r->group_id);
+    if(e == OK) e = put_u32(b, (uint32_t)r->dependency_count);
+    for(size_t i = 0; e == OK && i < r->dependency_count; i++){
+        e = put_u8(b, (uint8_t)r->dependencies[i].kind);
+        if(e == OK) e = put_u64(b, r->dependencies[i].id);
+    }
+    return e;
+}
+
+Err get_submit(Reader *r, SubmitRequest *out){
+    SubmitRequest x = {0};
+    Err e = get_string(r, &x.binary, MAX_PATH_BYTES - 1);
+    if(e != OK) return e;
+    x.resources = get_resource(r);
+    x.time_seconds = get_u32(r);
+    x.every_seconds = get_u32(r);
+    x.priority = get_u8(r);
+    x.preemptible = get_u8(r) != 0;
+    x.group_id = get_u64(r);
+    uint32_t n = get_u32(r);
+    if(n > PENDING_CAPACITY) r->error = PROTOCOL_ERROR;
+    for(int i = 0; r->error == OK && i < n; i++){
+        x.dependencies[i].kind = (DependencyKind)get_u8(r);
+        x.dependencies[i].id = get_u64(r);
+        if(x.dependencies[i].kind != DEP_JOB && x.dependencies[i].kind != DEP_GROUP) r->error = PROTOCOL_ERROR;
+    }
+    x.dependency_count = n;
+    if(reader_done(r) != OK){
+        submit_request_free(&x);
+        return PROTOCOL_ERROR;
+    }
+    *out = x;
+    return OK;
+}

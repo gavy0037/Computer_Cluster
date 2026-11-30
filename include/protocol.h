@@ -114,6 +114,10 @@ RunResult get_result(Reader *r);
 Err put_status(Buffer *b, Err code, ErrorStage stage, int saved, const char *text);
 Err get_status(Reader *r, ErrorDetail *out);
 
+Err put_submit(Buffer *b, const SubmitRequest *r);
+Err get_submit(Reader *r, SubmitRequest *out);
+
+
 void frame_free(Frame *f);
 void decoder_free(FrameDecoder *d);
 Err frame_encode(const Message *m, Buffer *out);

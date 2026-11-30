@@ -36,5 +36,8 @@ Err connection_service(Connection *c , int revents , FrameHandler handle , void 
 Err net_enqueue(Connection *c , Message *m , TxClass priority);
 Err flush_tx(Connection *c);
 
+Err send_text(Connection *c, uint16_t type , const char *text);
+Err send_u64(Connection *c , uint16_t type , uint64_t value);
+
 
 #endif
