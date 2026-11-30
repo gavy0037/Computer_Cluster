@@ -18,6 +18,8 @@ typedef struct {
 
 struct Peer {
     Connection io;
+    Scheduler *scheduler;
+    char user[USERNAME_BYTES];
     JobId following; // zero when this client is not following a job
     Peer *next; // next connected client in the scheduler list
 };
@@ -132,6 +134,9 @@ Err artifact_retain(Artifact *program);
 void artifact_release(Artifact *program);
 Err output_append(Scheduler *, RunKey, uint64_t, const uint8_t *, size_t);
 Err checkpoint_accept(Scheduler *, RunKey, uint64_t, const uint8_t *, size_t, uint64_t);
+// Pass the Peer as context for the first client frame.
+Err scheduler_client_login(void *context, Connection *connection, Frame *frame);
+
 // log frames contain a job id followed by length-prefixed bytes
 Err logs_send(Scheduler *s, Peer *p, JobId id, bool follow);
 Err logs_unfollow(Peer *p);
