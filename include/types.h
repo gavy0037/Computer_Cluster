@@ -11,16 +11,8 @@ typedef uint64_t JobId;
 typedef uint64_t WorkerId;
 typedef uint64_t TemplateId;
 typedef uint64_t RunId;
-typedef uint64_t RequestId;
 typedef uint64_t StreamId;
-typedef uint64_t SubmitSeq;
 typedef struct Cache Cache;
-
-typedef struct{
-    uint8_t bytes[16]; // stores a random sequence, to see how is it used, see where is it used to understand what it acutllly meanst
-} Token;
-
-typedef Token ClientInstance;
 
 typedef struct {
     uint8_t *data;
@@ -72,7 +64,6 @@ typedef struct {
 typedef struct Scheduler Scheduler;
 typedef struct Connection Connection;   // Forward declaration for a network socket connection
 typedef struct ArtifactService ArtifactService;
-typedef struct ArtifactService ArtifactService;
 
 
 typedef struct {
@@ -101,11 +92,8 @@ typedef enum{
 typedef enum{
     PH_NONE = 0,
     PREPARING,
-    READY,
-    START_SENT,
     EXECUTING,
     STOPPING,
-    FLUSHING,
     DONE,
 } RunPhase;
 
@@ -142,7 +130,6 @@ enum {
 typedef struct {
     char *original_command;  // Owned copy of the submitted executable name or path
     ExecutionMode mode;      // Whether execution uses a transferred file or a directly resolved command name
-    bool has_artifact;       // Whether the submission has a snapshotted executable described by artifact
     ArtifactRef artifact;    // Hash, size and safe filename of the executable snapshot, when one exists
     Resource resources;      // Core, RAM and GPU quantities required for admission and placement
     uint32_t time_seconds;   // Requested execution time limit, expressed in seconds
@@ -159,7 +146,6 @@ typedef struct {
     uint64_t peak_rss_bytes; // Highest resident memory usage reported for the process, in bytes
     uint64_t faults;         // Reported page-fault count (combined minor and major counts)
     uint64_t cpu_us;         // CPU time used by the process, measured in microseconds
-    uint64_t sample_seq;     // Sequence number distinguishing newer measurements from older samples
 } Telemetry;
 
 typedef struct {
@@ -171,8 +157,6 @@ typedef struct {
     uint16_t setup_stage;          // Setup operation that failed (encoded as an ErrorStage value)
     int32_t os_errno;              // Saved OS error number for a failed setup operation
     Telemetry final_usage;         // Final resource measurements for this child process
-    uint64_t final_output_offset;  // Run-local byte offset of output required before accepting completion
-    uint64_t final_checkpoint_seq; // Last checkpoint sequence required before accepting completion
 } RunResult;
 
 Err buffer_append(Buffer *b, const void *bytes, size_t length);

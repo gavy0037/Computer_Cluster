@@ -18,7 +18,6 @@ typedef enum {
     EXEC_ERROR,// starting the requested program failed
     LIMIT_ERROR,// a size, count, or resource limit was exceeded
     PROTOCOL_ERROR,// a message is invalid or violates the protocol
-    VERSION_MISMATCH,// the received protocol version is unsupported
     STALE_RUN,// the message refers to an outdated job run
     WOULD_BLOCK,// the operation cannot make progress without waiting
     DISCONNECTED,// the connection was closed or lost
@@ -30,7 +29,6 @@ typedef enum { // basically, where did this error occured
     ST_NONE = 0,
     ST_SOURCE_OPEN, // when opening a soruce file
     ST_SNAPSHOT_READ, // when reading some data like reading a file
-    ST_SNAPSHOT_WRITE, // when writting a file
     ST_CACHE_OPEN, // when a file was in worker and in it's cache
     ST_TRANSFER, // during data transfer
     ST_DIRECTORY, // when error occurs with directories
@@ -41,7 +39,6 @@ typedef enum { // basically, where did this error occured
     ST_EXEC, // when calling exec if exec fails
     ST_FORK, // when forking the child fails
     ST_CHECKPOINT, // when data is being stored or job is running and there occurs an error
-    ST_LEASE, // 
     ST_CLEANUP, // when cleanup the resources after rurnning the job
     ST_PROTOCOL,// when encoding, decoding network messages
     ST_SESSION, // when we are doing some communication session between machines

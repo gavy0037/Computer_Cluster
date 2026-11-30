@@ -39,14 +39,12 @@ Err admission_return(Scheduler *s, JobId id, RequeueReason reason, uint64_t now)
         why = "migrated";
     }
     job_transition(s, j, QUEUED, why, now);
-    schedule_request(s, CAUSE_RESULT);
+    schedule_request(s);
     return OK;
 }
 
-// checks if theres room for the request and starts file work,out gets the ticket used to match the result
-Err admission_begin(Scheduler *s, ClientKey client, const SubmitRequest *request,
-                    uint64_t now, AdmissionTicket *out){
-    (void)now;
+// accepts one job,out gets its id while the file helper prepares its executable
+Err admission_begin(Scheduler *s, const char *owner, const SubmitRequest *request, uint64_t now, JobId *out){
     if(s->stopping){
         return BAD_STATE;
     }
@@ -58,134 +56,72 @@ Err admission_begin(Scheduler *s, ClientKey client, const SubmitRequest *request
     if(e != OK){
         return e;
     }
-    if(s->next_ticket == UINT64_MAX){
+    if(s->next_job == UINT64_MAX){
         return LIMIT_ERROR;
     }
-    PendingAdmission *p = calloc(1, sizeof *p);
-    if(!p){
-        return IO_ERROR;
-    }
-    p->request = *request;
-    p->request.binary = strdup(request->binary);
-    p->client = client;
-    if(!p->request.binary){
-        e = IO_ERROR;
-        goto bad;
-    }
-    int n;
-    if(strchr(request->binary, '/') && request->binary[0] != '/'){
-        n = snprintf(p->resolved, sizeof p->resolved, "%s/%s", s->startup_cwd, request->binary);
-    }else{
-        n = snprintf(p->resolved, sizeof p->resolved, "%s", request->binary);
-    }
-    if(n < 0 || n >= (int)sizeof p->resolved){
-        e = LIMIT_ERROR;
-        goto bad;
-    }
-    p->ticket = ++s->next_ticket;
-    e = artifact_submit(s->artifacts, p->ticket, p->resolved);
-    if(e != OK){
-        goto bad;
-    }
-    p->next = s->pending;
-    s->pending = p;
-    s->pending_count++;
-    *out = p->ticket;
-    return PENDING;
-bad:
-    submit_request_free(&p->request);
-    free(p);
-    return e;
-}
-
-// makes a queued job from the pending request,takes ownership of spec and puts the new job in out
-static Err submitted_job(Scheduler *s, PendingAdmission *p, JobSpec *spec,
-                         ArtifactId artifact, uint64_t now, Job **out){
-    if(s->next_job == UINT64_MAX){
+    char path[MAX_PATH_BYTES];
+    int n = strchr(request->binary, '/') && request->binary[0] != '/' ?
+        snprintf(path, sizeof path, "%s/%s", s->startup_cwd, request->binary) :
+        snprintf(path, sizeof path, "%s", request->binary);
+    if(n < 0 || n >= (int)sizeof path){
         return LIMIT_ERROR;
     }
     Job *j = calloc(1, sizeof *j);
     if(!j){
         return IO_ERROR;
     }
+    j->spec.original_command = strdup(path);
+    if(!j->spec.original_command){
+        free(j);
+        return IO_ERROR;
+    }
     j->id = s->next_job + 1;
     j->attempt = 1;
-    j->spec = *spec;
-    j->artifact_id = artifact;
-    j->owns_artifact = artifact != 0;
+    j->spec.resources = request->resources;
+    j->spec.time_seconds = request->time_seconds;
+    j->spec.base_priority = request->priority;
     j->state = QUEUED;
     j->queued_since = now;
     j->pending = true;
-    memcpy(j->owner, p->client.username, USERNAME_BYTES);
-    Err e = store_job(s, j);
+    snprintf(j->owner, sizeof j->owner, "%s", owner);
+    e = store_job(s, j);
+    if(e == OK){
+        e = artifact_submit(s->artifacts, j->id, path);
+        if(e != OK){
+            s->jobs[--s->job_count] = NULL;
+        }
+    }
     if(e != OK){
+        job_spec_free(&j->spec);
         free(j);
         return e;
     }
-    *spec = (JobSpec){0};
-    s->next_job++;
-    *out = j;
+    s->next_job = j->id;
+    s->pending_count++;
+    *out = j->id;
+    log_line(&s->log, "SCHEDULER", 0, "Job %llu SUBMITTED by %s",
+             (unsigned long long)j->id, j->owner);
     return OK;
 }
 
-// matches the file result to its ticket,queues the job on success and replies to the client
-void admission_complete(Scheduler *s, AdmissionTicket ticket, const ArtifactResult *result,
-                        uint64_t now){
-    // the file worker returns results in submission order
-    PendingAdmission **link = &s->pending;
-    while(*link && (*link)->ticket != ticket){
-        link = &(*link)->next;
-    }
-    if(!*link){
-        if(result->artifact_id){
-            artifact_release(s->artifacts, result->artifact_id);
-        }
+// applies one file result to its job and consumes the result's program reference
+void admission_complete(Scheduler *s, ArtifactResult *result, uint64_t now){
+    Job *j = job_find(s, result->job_id);
+    if(!j || job_terminal(j->state) || j->program_ready){
+        artifact_result_free(result);
         return;
     }
-    PendingAdmission *p = *link;
-    *link = p->next;
-    Err e = s->stopping ? BAD_STATE : result->error;
-    JobSpec spec = {0};
-    Job *job = NULL;
-    if(e == OK){
-        spec.original_command =
-            strdup(result->mode == MODE_DIRECT ? p->resolved : p->request.binary);
-        if(!spec.original_command){
-            e = IO_ERROR;
-        }
-        spec.mode = result->mode;
-        spec.has_artifact = result->mode == MODE_FILE;
-        spec.artifact = result->ref;
-        spec.resources = p->request.resources;
-        spec.time_seconds = p->request.time_seconds;
-        spec.base_priority = p->request.priority;
-    }
-    if(e == OK){
-        e = submitted_job(s, p, &spec, result->artifact_id, now, &job);
-    }
-    if(e != OK){
-        s->pending_count--;
-        if(result->artifact_id){
-            artifact_release(s->artifacts, result->artifact_id);
-        }
-        request_reply(s, p->client, SUBMIT_REPLY, e, result->stage,
-                      e == FILE_CHANGED ? 0 : result->saved_errno,
-                      "submission could not be committed", 0, 0, 0);
+    if(s->stopping || result->error != OK){
+        snprintf(j->diagnosis, sizeof j->diagnosis, "Executable preparation failed (error %d,stage %d,errno %d)",
+                 s->stopping ? BAD_STATE : result->error, result->stage, result->saved_errno);
+        job_transition(s, j, FAILED, j->diagnosis, now);
     }else{
-        request_reply(s, p->client, SUBMIT_REPLY, OK, ST_NONE, 0,
-                      "submitted", 1, job->id, job->state);
-        log_line(&s->log, "SCHEDULER", 0, "Job %llu SUBMITTED by %s",
-                 (unsigned long long)job->id, job->owner);
-        if(result->mode == MODE_DIRECT && strchr(p->request.binary, '/')){
-            log_line(&s->log,
-                     "SCHEDULER",
-                     0,
-                     "Program for %s runs directly on worker; no transfer",
-                     p->client.username);
-        }
-        schedule_request(s, CAUSE_SUBMIT);
+        j->program = result->program;
+        result->program = NULL;
+        j->spec.mode = j->program ? MODE_FILE : MODE_DIRECT;
+        if(j->program) j->spec.artifact = j->program->ref;
+        j->program_ready = true;
     }
-    job_spec_free(&spec);
-    submit_request_free(&p->request);
-    free(p);
+    artifact_result_free(result);
+    schedule_request(s);
 }

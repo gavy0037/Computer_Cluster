@@ -70,7 +70,12 @@ Err reserve_run(Scheduler *s, JobId id, WorkerId worker, uint64_t now, RunKey *o
     if(!j || !w){
         return NOT_FOUND;
     }
-    if(j->state != QUEUED || j->reservation || w->health != ALIVE ||
+    return reserve_job_on_worker(s, j, w, now, out);
+}
+
+// holds resources for an already found job and worker before sending its assignment
+Err reserve_job_on_worker(Scheduler *s, Job *j, WorkerRecord *w, uint64_t now, RunKey *out){
+    if(j->state != QUEUED || !j->program_ready || j->reservation || w->health != ALIVE ||
        w->draining || w->departed || !w->attached){
         return BAD_STATE;
     }
@@ -80,18 +85,15 @@ Err reserve_run(Scheduler *s, JobId id, WorkerId worker, uint64_t now, RunKey *o
     if(s->next_run >= UINT64_MAX){
         return LIMIT_ERROR;
     }
-    if(j->artifact_id){
-        Err e = artifact_retain(s->artifacts, j->artifact_id);
-        if(e != OK){
-            return e;
-        }
-    }
-    j->run_owns_artifact = j->artifact_id != 0;
+    Err e = artifact_retain(j->program);
+    if(e != OK) return e;
+    j->run_program = j->program;
     Resource r = j->spec.resources;
     w->held.cores += r.cores;
     w->held.ram_bytes += r.ram_bytes;
     w->held.gpus += r.gpus;
-    j->queued_total += now - j->queued_since;
+    if(now < j->queued_since) now = j->queued_since;
+    j->queued_total = deadline_after(j->queued_total, now - j->queued_since);
     j->worker = w;
     j->reservation = true;
     j->phase = PREPARING;
@@ -100,7 +102,6 @@ Err reserve_run(Scheduler *s, JobId id, WorkerId worker, uint64_t now, RunKey *o
         ++s->next_run
     };
     j->received_run_output = 0;
-    j->have_data_end = false;
     j->telemetry = (Telemetry){
         .run = j->run
     };
@@ -128,8 +129,7 @@ void release_run(Scheduler *s, Job *j){
     j->counted_running = false;
     j->reservation = false;
     j->phase = DONE;
-    if(j->run_owns_artifact){
-        artifact_release(s->artifacts, j->artifact_id);
-        j->run_owns_artifact = false;
-    }
+    artifact_release(j->run_program);
+    j->run_program = NULL;
+    (void)s;
 }
