@@ -46,13 +46,13 @@ Err cache_started(Cache *c, CacheEntry *entry){
     return monotonic_now(&entry->last_start);
 }
 
-// removes the oldest unused files until the cache fits,protect is the file just stored
+// removes the oldest unused files,keeps running programs and the most recently stored one
 Err cache_trim(Cache *c, const Digest *protect){
     while(c->bytes > c->limit){
         CacheEntry **oldest = NULL;
         for(CacheEntry **p = &c->entries; *p; p = &(*p)->next){
             CacheEntry *e = *p;
-            if(!e->pins && !(protect && digest_equal(e->ref.digest, *protect)) &&
+            if(!e->pins && e != c->newest && !(protect && digest_equal(e->ref.digest, *protect)) &&
                (!oldest || e->last_start < (*oldest)->last_start)){
                 oldest = p;
             }
@@ -173,6 +173,7 @@ Err cache_receive(Cache *c, const BlobEvent *event){
         c->entries = entry;
     }
     entry->ref = r->ref;
+    c->newest = entry;
     c->bytes = c->bytes - previous + entry->ref.size;
     c->inventory_version++;
     r->temporary[0] = 0;

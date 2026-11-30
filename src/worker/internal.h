@@ -34,6 +34,7 @@ typedef struct {
 struct Cache {
     char directory[MAX_PATH_BYTES]; // Worker-local directory storing cached executables and metadata
     CacheEntry *entries; // linked list of cached executables
+    CacheEntry *newest; // most recently stored executable,kept even when over the limit
     uint64_t bytes;                 // Total executable bytes currently charged to the cache
     uint64_t limit;                 // Maximum allowed cache size in bytes
     uint64_t inventory_version;     // Version incremented whenever advertised cache contents change
@@ -92,8 +93,9 @@ void worker_close_fds_except(int keep);
 Err child_setup_exec(const RunPreparation *p, int error_fd);
 Err output_open(OutputReader *r, const char *directory);
 Err cache_inventory(const Cache *c, DigestVector *out);
-Err output_read(OutputReader *r, Buffer *bytes);
-void output_commit(OutputReader *r, size_t sent);
+// output frames contain run key,byte offset and length-prefixed bytes
+// call every output tick and wait for ok after reaping before queuing the result
+Err output_pump(OutputReader *r, Connection *connection, RunKey run, size_t max_chunks);
 void output_close(OutputReader *r);
 
 

@@ -106,10 +106,10 @@ Err child_setup_exec(const RunPreparation *p, int error_fd){
         setup_failure(error_fd, ST_DIRECTORY);
     }
     if(geteuid() == 0){
-        const char *paths[] = {".", "output.log", "checkpoint", ".osn_marker", "checkpoint/state", "program"};
-        size_t count = p->spec.mode == MODE_FILE ? 6 : 5;
+        const char *paths[] = {".", "output.log", "checkpoint", "checkpoint/state", "program"};
+        size_t count = p->spec.mode == MODE_FILE ? 5 : 4;
         for(size_t i = 0; i < count; i++){
-            if(chown(paths[i], p->nobody_uid, p->nobody_gid) < 0 && !(i == 4 && errno == ENOENT)){
+            if(chown(paths[i], p->nobody_uid, p->nobody_gid) < 0 && !(i == 3 && errno == ENOENT)){
                 setup_failure(error_fd, ST_PRIVILEGE);
             }
         }
