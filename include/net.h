@@ -19,14 +19,14 @@ typedef struct TxItem { // TxItem -> Transition Item, stores the information for
     struct TxItem *next;
 } TxItem;
 
-typedef struct {
+struct Connection {
     int fd; // the file descriptor
     size_t queued_bytes, limit; // these are when we have to send something but the socket is not sending the message at the speed we want so it gets queued, and limit is the max bytes that can be queued
 
     bool closed , connecting;
     FrameDecoder decoder;
     TxItem *head[2] , *tail[2] , *active; // active is the current item being sent
-} Connection;
+};
 
 typedef Err (*FrameHandler)(void *context , Connection *c , Frame *frame); // A frame handler function signature, so that i can the name framehandler it self to handler frame recieved by the different types(sched, worker and client)
 

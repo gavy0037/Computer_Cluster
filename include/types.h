@@ -9,13 +9,17 @@
 
 typedef uint64_t JobId;
 typedef uint64_t WorkerId;
+typedef uint64_t TemplateId;
 typedef uint64_t RunId;
 typedef uint64_t StreamId;
+typedef uint64_t SubmitSeq;
 typedef struct Cache Cache;
 
 typedef struct{
     uint8_t bytes[16]; // stores a random sequence, to see how is it used, see where is it used to understand what it acutllly meanst
 } Token;
+
+typedef Token ClientInstance;
 
 typedef struct {
     uint8_t *data;
@@ -168,7 +172,7 @@ typedef struct {
     Telemetry final_usage;         // Final resource measurements for this child process
     uint64_t final_output_offset;  // Run-local byte offset of output required before accepting completion
     uint64_t final_checkpoint_seq; // Last checkpoint sequence required before accepting completion
-} RunResult;;
+} RunResult;
 
 Err buffer_append(Buffer *b, const void *bytes, size_t length);
 void buffer_free(Buffer *b);

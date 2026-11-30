@@ -11,17 +11,13 @@ enum SubmitFlag {
     FLAG_TIME = 1u << 2,         // Max wall-clock time in seconds before it gets killed
     FLAG_PRIORITY = 1u << 3,     // Queue priority from 1 (highest) to 3 (lowest)
     FLAG_GPU = 1u << 4,          // Number of GPUs needed (defaults to 0)
-    FLAG_DEPENDENCIES = 1u << 5, // Wait for these specific jobs to finish before queuing this one
-    FLAG_GROUP = 1u << 6,        // Put this job in a group so future jobs can depend on it
-    FLAG_PREEMPTIBLE = 1u << 7,  // Can be temporarily killed to make room for a Priority 1 job
-    FLAG_EVERY = 1u << 8,        // Makes this a recurring cron template instead of a normal job
 };
 
 static Err natural(const char *s, uint64_t max, bool positive, uint64_t *out){
     if (!s[0] || s[0] == '-') {
         return INVALID_ARGUMENT;
     }
-    for (char *p = s; *p; p++) {
+    for (const char *p = s; *p; p++) {
         if (*p < '0' || *p > '9') {
             return INVALID_ARGUMENT;
         }
@@ -121,32 +117,6 @@ static Err tokens(const char *line, char ***out, size_t *count)
     *count = n;
     return OK;
 }
-static Err dependencies(char *text, SubmitRequest *r)
-{
-    if (!text[0] || text[0] == ',' || text[strlen(text) - 1] == ',' || strstr(text, ",,")) {
-        return INVALID_ARGUMENT;
-    }
-    char *save = NULL;
-    for (char *p = strtok_r(text, ",", &save); p; p = strtok_r(NULL, ",", &save)) {
-        DependencyKind kind = DEP_JOB;
-        if (*p == 'g') {
-            kind = DEP_GROUP;
-            p++;
-        }
-        uint64_t id;
-        if (natural(p, UINT64_MAX, true, &id) != OK || r->dependency_count >= PENDING_CAPACITY) {
-            return INVALID_ARGUMENT;
-        }
-        for (size_t i = 0; i < r->dependency_count; i++) {
-            if (r->dependencies[i].kind == kind && r->dependencies[i].id == id) {
-                return INVALID_ARGUMENT;
-            }
-        }
-        r->dependencies[r->dependency_count++] = (DependencyRef){kind, id};
-    }
-    return OK;
-}
-
 Err validate_submit(const SubmitRequest *r, ErrorDetail *why)
 {
     if (r->dependency_count || r->group_id || r->preemptible || r->every_seconds) {
@@ -155,25 +125,19 @@ Err validate_submit(const SubmitRequest *r, ErrorDetail *why)
         return BAD_STATE;
     }
     if (!r->binary || !r->binary[0] || !r->resources.cores || !r->resources.ram_bytes ||
-        !r->time_seconds || r->priority < 1 || r->priority > 3 ||
-        (r->every_seconds && r->dependency_count)) {
+        !r->time_seconds || r->priority < 1 || r->priority > 3) {
         why->code = INVALID_ARGUMENT;
         snprintf(
-            why->text, sizeof why->text, "invalid resources/priority or every with dependencies");
+            why->text, sizeof why->text, "invalid executable, resources, time or priority");
         return INVALID_ARGUMENT;
     }
     return OK;
 }
-Err parse_submit(const char *line, SubmitRequest *out, ErrorDetail *why)
+static Err parse_submit_tokens(char **v, size_t n, SubmitRequest *out, ErrorDetail *why)
 {
-    char **v = NULL;
-    size_t n = 0;
     SubmitRequest r = {0};
     unsigned seen = 0;
-    Err e = tokens(line, &v, &n);
-    if (e != OK) {
-        return e;
-    }
+    Err e = OK;
     if (n < 2 || strcmp(v[0], "submit") != 0) {
         e = INVALID_ARGUMENT;
         goto done;
@@ -197,14 +161,12 @@ Err parse_submit(const char *line, SubmitRequest *out, ErrorDetail *why)
             bit = FLAG_PRIORITY;
         } else if (!strcmp(flag, "-gpu")) {
             bit = FLAG_GPU;
-        } else if (!strcmp(flag, "-depends-on")) {
-            bit = FLAG_DEPENDENCIES;
-        } else if (!strcmp(flag, "-group")) {
-            bit = FLAG_GROUP;
-        } else if (!strcmp(flag, "-preemptible")) {
-            bit = FLAG_PREEMPTIBLE;
-        } else if (!strcmp(flag, "-every")) {
-            bit = FLAG_EVERY;
+        } else if (!strcmp(flag, "-depends-on") || !strcmp(flag, "-group") ||
+                   !strcmp(flag, "-preemptible") || !strcmp(flag, "-every")) {
+            e = BAD_STATE;
+            why->code = e;
+            snprintf(why->text, sizeof why->text, "This option is added in M3");
+            goto done;
         } else {
             e = INVALID_ARGUMENT;
             goto done;
@@ -214,22 +176,11 @@ Err parse_submit(const char *line, SubmitRequest *out, ErrorDetail *why)
             goto done;
         }
         seen |= bit;
-        if (bit == FLAG_PREEMPTIBLE) {
-            r.preemptible = true;
-            continue;
-        }
         if (++i >= n) {
             e = INVALID_ARGUMENT;
             goto done;
         }
-        if (bit == FLAG_DEPENDENCIES) {
-            e = dependencies(v[i], &r);
-            if (e != OK) {
-                goto done;
-            }
-            continue;
-        }
-        e = natural(v[i], bit == FLAG_GROUP ? UINT64_MAX : UINT32_MAX, bit != FLAG_GPU, &value);
+        e = natural(v[i], UINT32_MAX, bit != FLAG_GPU, &value);
         if (e != OK) {
             goto done;
         }
@@ -253,12 +204,6 @@ Err parse_submit(const char *line, SubmitRequest *out, ErrorDetail *why)
         case FLAG_GPU:
             r.resources.gpus = (uint32_t)value;
             break;
-        case FLAG_GROUP:
-            r.group_id = value;
-            break;
-        case FLAG_EVERY:
-            r.every_seconds = (uint32_t)value;
-            break;
         }
     }
     const unsigned required = FLAG_CORES | FLAG_RAM | FLAG_TIME | FLAG_PRIORITY;
@@ -273,10 +218,21 @@ Err parse_submit(const char *line, SubmitRequest *out, ErrorDetail *why)
     }
 done:
     submit_request_free(&r);
-    tokens_free(v, n);
-    if (e != OK) {
+    if (e != OK && e != BAD_STATE) {
         why->code = e;
         snprintf(why->text, sizeof why->text, "invalid submit; require -cores -ram -time -prio");
+    }
+    return e;
+}
+
+Err parse_submit(const char *line, SubmitRequest *out, ErrorDetail *why)
+{
+    char **v = NULL;
+    size_t n = 0;
+    Err e = tokens(line, &v, &n);
+    if (e == OK) {
+        e = parse_submit_tokens(v, n, out, why);
+        tokens_free(v, n);
     }
     return e;
 }
@@ -302,7 +258,7 @@ Err parse_command(const char *line, Command *out, ErrorDetail *why)
     }
     if (!strcmp(v[0], "submit")) {
         c.kind = CMD_SUBMIT;
-        e = parse_submit(line, &c.submit, why);
+        e = parse_submit_tokens(v, n, &c.submit, why);
     } else if (n == 1 && !strcmp(v[0], "nodes")) {
         c.kind = CMD_NODES;
     } else if (n == 1 && !strcmp(v[0], "crons")) {
