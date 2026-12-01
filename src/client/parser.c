@@ -4,15 +4,6 @@
 #include <string.h>
 #include <stdio.h>
 
-enum SubmitFlag {
-
-    FLAG_CORES = 1u << 0,        // CPU cores the scheduler must reserve
-    FLAG_RAM = 1u << 1,          // Max memory in MB (worker kills the job if it goes over)
-    FLAG_TIME = 1u << 2,         // Max wall-clock time in seconds before it gets killed
-    FLAG_PRIORITY = 1u << 3,     // Queue priority from 1 (highest) to 3 (lowest)
-    FLAG_GPU = 1u << 4,          // Number of GPUs needed (defaults to 0)
-};
-
 static Err natural(const char *s, uint64_t max, bool positive, uint64_t *out){
     if (!s[0] || s[0] == '-') {
         return INVALID_ARGUMENT;
@@ -117,29 +108,68 @@ static Err tokens(const char *line, char ***out, size_t *count)
     *count = n;
     return OK;
 }
+// shared by the client and the scheduler,which never trusts the client
 Err validate_submit(const SubmitRequest *r, ErrorDetail *why)
 {
-    if (r->dependency_count || r->group_id || r->preemptible || r->every_seconds) {
-        why->code = BAD_STATE;
-        snprintf(why->text, sizeof why->text, "This option is added in M3");
-        return BAD_STATE;
+    const char *text = NULL;
+    if (!r->binary || !r->binary[0] || strlen(r->binary) >= MAX_PATH_BYTES) {
+        text = "submit requires an executable path (at most 4095 bytes).";
+    } else if (!r->resources.cores || !r->resources.ram_bytes || !r->time_seconds ||
+               r->priority < 1 || r->priority > 3) {
+        text = "Required: -cores N -ram MB -time SEC -prio 1|2|3 (positive integers).";
+    } else if (r->every_seconds && r->dependency_count) {
+        text = "-every cannot be combined with -depends-on.";
+    } else if (r->dependency_count > PENDING_CAPACITY) {
+        text = "Invalid dependency list.";
     }
-    if (!r->binary || !r->binary[0] || !r->resources.cores || !r->resources.ram_bytes ||
-        !r->time_seconds || r->priority < 1 || r->priority > 3) {
-        why->code = INVALID_ARGUMENT;
-        snprintf(
-            why->text, sizeof why->text, "invalid executable, resources, time or priority");
-        return INVALID_ARGUMENT;
+    if (!text) {
+        return OK;
     }
-    return OK;
+    why->code = INVALID_ARGUMENT;
+    snprintf(why->text, sizeof why->text, "%s", text);
+    return INVALID_ARGUMENT;
 }
+
+// parses 1,2,g3 into job and group references
+static Err parse_dependencies(const char *list, SubmitRequest *r)
+{
+    const char *p = list;
+    while (*p) {
+        DependencyKind kind = DEP_JOB;
+        if (*p == 'g') {
+            kind = DEP_GROUP;
+            p++;
+        }
+        char digits[24];
+        size_t n = strcspn(p, ",");
+        if (!n || n >= sizeof digits || r->dependency_count >= PENDING_CAPACITY) {
+            return INVALID_ARGUMENT;
+        }
+        memcpy(digits, p, n);
+        digits[n] = 0;
+        uint64_t id;
+        if (natural(digits, UINT64_MAX, true, &id) != OK) {
+            return INVALID_ARGUMENT;
+        }
+        r->dependencies[r->dependency_count++] = (DependencyRef){kind, id};
+        p += n;
+        if (*p == ',' && !*++p) {
+            return INVALID_ARGUMENT;
+        }
+    }
+    return r->dependency_count ? OK : INVALID_ARGUMENT;
+}
+
 static Err parse_submit_tokens(char **v, size_t n, SubmitRequest *out, ErrorDetail *why)
 {
+    static const char *const flags[] = {"-cores", "-ram", "-time", "-prio", "-gpu",
+                                        "-group", "-every", "-depends-on", "-preemptible"};
     SubmitRequest r = {0};
     unsigned seen = 0;
-    Err e = OK;
+    Err e = INVALID_ARGUMENT;
+    why->text[0] = 0;
     if (n < 2 || strcmp(v[0], "submit") != 0) {
-        e = INVALID_ARGUMENT;
+        snprintf(why->text, sizeof why->text, "submit requires an executable path (at most 4095 bytes).");
         goto done;
     }
     r.binary = strdup(v[1]);
@@ -148,68 +178,49 @@ static Err parse_submit_tokens(char **v, size_t n, SubmitRequest *out, ErrorDeta
         goto done;
     }
     for (size_t i = 2; i < n; i++) {
-        const char *flag = v[i];
-        unsigned bit = 0;
-        uint64_t value = 0;
-        if (!strcmp(flag, "-cores")) {
-            bit = FLAG_CORES;
-        } else if (!strcmp(flag, "-ram")) {
-            bit = FLAG_RAM;
-        } else if (!strcmp(flag, "-time")) {
-            bit = FLAG_TIME;
-        } else if (!strcmp(flag, "-prio")) {
-            bit = FLAG_PRIORITY;
-        } else if (!strcmp(flag, "-gpu")) {
-            bit = FLAG_GPU;
-        } else if (!strcmp(flag, "-depends-on") || !strcmp(flag, "-group") ||
-                   !strcmp(flag, "-preemptible") || !strcmp(flag, "-every")) {
-            e = BAD_STATE;
-            why->code = e;
-            snprintf(why->text, sizeof why->text, "This option is added in M3");
-            goto done;
-        } else {
-            e = INVALID_ARGUMENT;
+        size_t f = 0;
+        while (f < 9 && strcmp(v[i], flags[f])) {
+            f++;
+        }
+        if (f == 9) {
+            snprintf(why->text, sizeof why->text, "Unknown submit flag '%.64s'.", v[i]);
             goto done;
         }
-        if (seen & bit) {
-            e = INVALID_ARGUMENT;
+        if (seen & (1u << f)) {
+            snprintf(why->text, sizeof why->text, "Duplicate flag '%s'.", flags[f]);
             goto done;
         }
-        seen |= bit;
+        seen |= 1u << f;
+        if (f == 8) {
+            r.preemptible = true;
+            continue;
+        }
         if (++i >= n) {
-            e = INVALID_ARGUMENT;
+            snprintf(why->text, sizeof why->text, "Missing flag value.");
             goto done;
         }
-        e = natural(v[i], UINT32_MAX, bit != FLAG_GPU, &value);
-        if (e != OK) {
-            goto done;
-        }
-        switch (bit) {
-        case FLAG_CORES:
-            r.resources.cores = (uint32_t)value;
-            break;
-        case FLAG_RAM:
-            r.resources.ram_bytes = value * BYTES_PER_MIB;
-            break;
-        case FLAG_TIME:
-            r.time_seconds = (uint32_t)value;
-            break;
-        case FLAG_PRIORITY:
-            if (value > 3) {
-                e = INVALID_ARGUMENT;
+        if (f == 7) {
+            if (parse_dependencies(v[i], &r) != OK) {
+                snprintf(why->text, sizeof why->text, "Invalid dependency list.");
                 goto done;
             }
-            r.priority = (uint8_t)value;
-            break;
-        case FLAG_GPU:
-            r.resources.gpus = (uint32_t)value;
-            break;
+            continue;
         }
-    }
-    const unsigned required = FLAG_CORES | FLAG_RAM | FLAG_TIME | FLAG_PRIORITY;
-    if ((seen & required) != required) {
-        e = INVALID_ARGUMENT;
-        goto done;
+        uint64_t value = 0;
+        uint64_t max = f == 1 ? UINT64_MAX / BYTES_PER_MIB : f == 5 ? UINT64_MAX : UINT32_MAX;
+        if (natural(v[i], max, f != 4, &value) != OK || (f == 3 && value > 3)) {
+            snprintf(why->text, sizeof why->text, "Invalid numeric flag value '%.64s'.", v[i]);
+            goto done;
+        }
+        switch (f) {
+        case 0: r.resources.cores = (uint32_t)value; break;
+        case 1: r.resources.ram_bytes = value * BYTES_PER_MIB; break;
+        case 2: r.time_seconds = (uint32_t)value; break;
+        case 3: r.priority = (uint8_t)value; break;
+        case 4: r.resources.gpus = (uint32_t)value; break;
+        case 5: r.group_id = value; break;
+        case 6: r.every_seconds = (uint32_t)value; break;
+        }
     }
     e = validate_submit(&r, why);
     if (e == OK) {
@@ -218,9 +229,8 @@ static Err parse_submit_tokens(char **v, size_t n, SubmitRequest *out, ErrorDeta
     }
 done:
     submit_request_free(&r);
-    if (e != OK && e != BAD_STATE) {
+    if (e != OK) {
         why->code = e;
-        snprintf(why->text, sizeof why->text, "invalid submit; require -cores -ram -time -prio");
     }
     return e;
 }
@@ -256,6 +266,7 @@ Err parse_command(const char *line, Command *out, ErrorDetail *why)
         tokens_free(v, n);
         return INVALID_ARGUMENT;
     }
+    why->text[0] = 0;
     if (!strcmp(v[0], "submit")) {
         c.kind = CMD_SUBMIT;
         e = parse_submit_tokens(v, n, &c.submit, why);
