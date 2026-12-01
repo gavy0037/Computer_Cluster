@@ -29,6 +29,7 @@ typedef struct {
 
 typedef struct {
     Digest *data;               // Owned dynamic array of cached executable digests
+    size_t len;                 // Number of digests in data
 } DigestVector;
 
 struct Cache {
@@ -40,6 +41,8 @@ struct Cache {
     uint64_t inventory_version;     // Version incremented whenever advertised cache contents change
     CacheIncoming incoming; // one executable transfer on this worker connection
     int lock_fd;                    // File descriptor holding the exclusive lock on the cache directory
+    LogContext *log;                // worker log for store/evict lines
+    uint64_t worker_id;             // tag for those lines
 };
 
 typedef struct {
@@ -66,7 +69,57 @@ typedef struct {
 typedef struct {
     bool seen;                  // Whether a checkpoint has been observed for this run
     Buffer bytes;               // Owned buffer holding the latest read checkpoint bytes
+    struct timespec mtime;      // Modification time of the state file last read
+    off_t size;                 // Size of the state file last read
 } CheckpointReader;
+
+#define CHECKPOINT_LIMIT (1024u * 1024u) // largest checkpoint state file accepted
+#define BLOB_EXECUTABLE 1
+#define BLOB_CHECKPOINT 2
+
+typedef struct Run {
+    RunKey run;
+    JobSpec spec;
+    char directory[MAX_PATH_BYTES]; // /tmp/osn_job_<id>
+    pid_t pid;                      // process group leader,zero before fork
+    bool reaped;
+    int status;                     // wait status once reaped
+    struct rusage usage;            // final usage from wait4
+    ChildError setup;               // nonzero stage when setup failed before exec
+    StopReason intent;              // why the worker stopped it,STOP_NONE otherwise
+    uint64_t deadline, kill_at;     // wall-clock limit and migrate sigkill escalation
+    Telemetry telemetry;            // latest live sample
+    OutputReader output;
+    CacheEntry *entry;              // pinned cache file for MODE_FILE
+    CheckpointReader checkpoint;
+    struct Run *next;
+} Run;
+
+typedef struct {
+    LogContext log;
+    Connection io;
+    WorkerId id;
+    Resource capacity;
+    Cache cache;
+    Run *runs;
+    Endpoint fallback;
+    bool has_fallback, root, draining, drain_sent;
+    uint16_t discovery_port;
+    uid_t nobody_uid;
+    gid_t nobody_gid;
+    uint64_t next_heartbeat, sent_inventory;
+    StreamId restore_stream, next_stream; // incoming checkpoint stream and next upload id
+    RunKey restore_run;
+    Buffer restore;                       // checkpoint received before its ASSIGN
+    bool restore_ready;
+} Worker;
+
+Err run_start(Worker *w, RunKey run, JobSpec *spec);
+void run_stop(Worker *w, Run *r, StopReason reason);
+Run *run_find(Worker *w, RunKey run);
+void runs_tick(Worker *w, uint64_t now);
+void runs_kill_all(Worker *w);
+size_t runs_count(const Worker *w);
 
 typedef struct {
     uint16_t type, kind;        // Blob operation (BLOB_BEGIN/CHUNK/END) and payload category (executable vs checkpoint)
@@ -93,6 +146,7 @@ void worker_close_fds_except(int keep);
 Err child_setup_exec(const RunPreparation *p, int error_fd);
 Err output_open(OutputReader *r, const char *directory);
 Err cache_inventory(const Cache *c, DigestVector *out);
+Err cache_scan(Cache *c);
 // output frames contain run key,byte offset and length-prefixed bytes
 // call every output tick and wait for ok after reaping before queuing the result
 Err output_pump(OutputReader *r, Connection *connection, RunKey run, size_t max_chunks);

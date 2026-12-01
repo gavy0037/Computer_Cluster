@@ -16,6 +16,7 @@ typedef struct {
     uint16_t discovery_port;
     bool logged_in, following, interactive, quit;
     uint64_t last_received;
+    unsigned waiting;
 } Client;
 static volatile sig_atomic_t interrupted, terminated;
 static void on_signal(int number) {
@@ -155,6 +156,8 @@ static Err client_message(void *context, Connection *connection, Frame *frame) {
             }
         } else if (frame->type == LOGS_END) {
             c->following = false;
+            if (c->waiting)
+                c->waiting--;
             if (data.len) {
                 putchar('\n');
                 fwrite(data.data, 1, data.len, stdout);
@@ -177,11 +180,13 @@ static Err client_message(void *context, Connection *connection, Frame *frame) {
             err = reader_done(&r);
         if (err != OK)
             return err;
+        if (c->waiting)
+            c->waiting--;
         c->following = false;
-        if (!strncmp(detail.text, "ERROR:", 6))
-            printf("[Client] %s\n", detail.text);
+        if (detail.code == QUEUE_FULL || !strncmp(detail.text, "ERROR:", 6))
+            printf("%s\n", detail.text);
         else
-            printf("[Client] ERROR: %s\n", detail.text);
+            printf("ERROR: %s\n", detail.text);
         prompt(c);
         fflush(stdout);
         return OK;
@@ -213,6 +218,8 @@ static Err client_message(void *context, Connection *connection, Frame *frame) {
         printf(strchr(text, '\n') ? "%s\n" : "[Client] %s\n", text); // tables go untagged, 1 liners get the tag
         if (!strncmp(text, "ERROR:", 6))
             c->following = false;
+        if (c->waiting)
+            c->waiting--;
         prompt(c);
     }
     free(text);
@@ -285,6 +292,8 @@ static void command(Client *c, const char *line) {
         send_err = send_u64(&c->connection, CANCEL_CRON_REQ, cmd.id);
         break;
     }
+    if (send_err == OK && cmd.kind != CMD_EXIT)
+        c->waiting++;
     frame_free(&m);
     command_free(&cmd);
     if (send_err != OK)
@@ -323,6 +332,11 @@ int main(int argc, char **argv) {
             break;
         if (error == OK || error == OK_ALREADY)
             error = tcp_connect(address, &c.connection, MAX_FRAME_BYTES);
+        else if (first) {
+            fprintf(stderr, "ERROR: Discovery failed after 3 attempts; no fallback address.\n");
+            result = 1;
+            break;
+        }
         if (error != OK && error != WOULD_BLOCK) {
             if (first) {
                 fputs("Unable to connect to scheduler.\n", stderr);
@@ -334,6 +348,7 @@ int main(int argc, char **argv) {
         }
         first = false;
         c.logged_in = false;
+        c.waiting = 0;
         while (!*c.user && !terminated) {
             if (username_valid(initial_user)) {
                 memcpy(c.user, initial_user, strlen(initial_user) + 1);
@@ -447,8 +462,7 @@ int main(int argc, char **argv) {
                 connection_close(&c.connection, DISCONNECTED);
                 break;
             }
-            if (eof && !c.following && c.connection.output.len == c.connection.sent &&
-                now - c.last_received > NS_PER_SECOND)
+            if (eof && !c.waiting && !c.following && c.connection.output.len == c.connection.sent)
                 c.quit = true;
         }
         connection_close(&c.connection, DISCONNECTED);
