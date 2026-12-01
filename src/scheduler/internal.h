@@ -63,6 +63,7 @@ struct Job {
     bool pending, reservation, counted_running;
     bool program_ready; // executable preparation finished so this job can be assigned
     uint8_t effective_priority; // ordering key for the current scheduling pass
+    bool quota_logged; // already printed ,so we dont spam it every pass
 
     uint64_t queued_since, queued_total;
     Artifact *program, *run_program; // references owned by the job and its active run

@@ -1,6 +1,7 @@
 #include "internal.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 // works out priority from the time waited since the job last entered the queue,never goes below one
 uint8_t job_priority(const Job *j, uint64_t now){
@@ -102,6 +103,42 @@ static WorkerRecord *pick_worker(Scheduler *s, Job *j){
     return best;
 }
 
+// cores this user is holding right now (only jobs that have a worker reserved)
+static uint32_t user_cores(const Scheduler *s, const char *owner){
+    uint32_t n = 0;
+    for(size_t i = 0; i < s->job_count; i++){
+        const Job *j = s->jobs[i];
+        if(j->reservation && !strcmp(j->owner, owner)) n += j->spec.resources.cores;
+    }
+    return n;
+}
+
+// over quota = more than half of all the cores that are still usable, exactly half is ok
+static bool over_quota(const Scheduler *s, const char *owner){
+    uint64_t total = 0;
+    for(size_t i = 0; i < s->worker_count; i++){
+        if(s->workers[i]->health != DEAD && !s->workers[i]->departed) total += s->workers[i]->capacity.cores;
+    }
+    return 2 * (uint64_t)user_cores(s, owner) > total;
+}
+
+// an over quota user's job has to wait only while some other user who is under quota has a queued job
+static bool quota_skip(Scheduler *s, Job *j, Job **order, size_t count){
+    if(!over_quota(s, j->owner)) return false;
+    for(size_t i = 0; i < count; i++){
+        Job *o = order[i];
+        if(o->state == QUEUED && !o->reservation && strcmp(o->owner, j->owner) && !over_quota(s, o->owner)){
+            if(!j->quota_logged){
+                log_line(&s->log, "SCHEDULER", 0, "Skipping Job %llu (user %s, quota exceeded) in favor of Job %llu (user %s)",
+                         (unsigned long long)j->id, j->owner, (unsigned long long)o->id, o->owner);
+                j->quota_logged = true;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 // one pass over the queued jobs: fifo stops at the first job that cannot be placed,priority goes on
 void schedule_pass(Scheduler *s, uint64_t now){
     s->scheduling_requested = false;
@@ -124,6 +161,7 @@ void schedule_pass(Scheduler *s, uint64_t now){
             if(!s->priority) break; // fifo waits for the oldest job's executable to be read
             continue;
         }
+        if(quota_skip(s, j, order, count)) continue;
         WorkerRecord *w = pick_worker(s, j);
         if(w){
             if(send_assignment(s, j, w, now) != OK) schedule_request(s);
