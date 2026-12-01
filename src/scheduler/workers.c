@@ -3,6 +3,48 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define SUSPECT_AFTER (2300 * NS_PER_MS) // 1 heartbeat missed
+#define DEAD_AFTER (6300 * NS_PER_MS) // 3 heartbeats missed in a row
+
+// gives the name of a worker state, only used for logs and warnings
+static const char *worker_state_name(WorkerState state){
+    static const char *names[] = {"?", "ALIVE", "SUSPECTED", "DEAD", "DRAINING"}; // same order as the WorkerState enum
+    if(state > DRAINING){
+        return "?";
+    }
+    return names[state];
+}
+
+// changes the state of a worker and logs it. for SUSPECTED and DEAD every user that has a job on that worker also gets a warning (1 per client session, not 1 per job)
+static void worker_transition(Scheduler *s, WorkerRecord *w, WorkerState state, const char *reason){
+    if(w->health == state){
+        return;
+    }
+    log_line(&s->log, "SCHEDULER", 0, "Worker %llu %s -> %s (%s)", (unsigned long long)w->id,
+             worker_state_name(w->health), worker_state_name(state), reason);
+    w->health = state;
+    if(state != SUSPECTED && state != DEAD){
+        return;
+    }
+    for(Peer *p = s->clients; p; p = p->next){
+        // no user name = its a worker or somebody who didnt login yet, skip it
+        if(!p->user[0]){
+            continue;
+        }
+        for(size_t i = 0; i < s->job_count; i++){
+            Job *j = s->jobs[i];
+            if(j->reservation && j->worker == w && !strcmp(j->owner, p->user)){
+                char text[160];
+                snprintf(text, sizeof text, "WARNING: Worker %llu %s (%s).", (unsigned long long)w->id,
+                         worker_state_name(state), reason);
+                send_text(&p->io, EVENT, text);
+                break; // 1 warning is enough for this client
+            }
+        }
+    }
+    schedule_request(s);
+}
+
 // sends one file (the exe) to the worker in pieces: a BEGIN frame, then chunks of 8KB, then an END frame with the hash so the worker can check it got everythng right
 static Err send_blob(Connection *c, StreamId stream, uint16_t kind, RunKey run, const ArtifactRef *ref, const uint8_t *bytes){
     Message m = {.type = BLOB_BEGIN};
@@ -47,23 +89,19 @@ static Err send_run(Scheduler *s, Job *j, WorkerRecord *w, bool force_binary){
     // MODE_FILE = the path had a slash so we read the file and ship it. otherwise its just a command name like "ls"
     if(e == OK && j->spec.mode == MODE_FILE){
         digest_hex(j->spec.artifact.digest, hex);
-        // worker has it alredy -> dont resend it. (force_binary is for when the worker lost the file)
         if(!force_binary && worker_has(w, j->spec.artifact.digest)){
             log_line(&s->log, "SCHEDULER", 0, "Job %llu: %s already cached (sha256 %s) on Worker %llu, not sending",
                      (unsigned long long)j->id, j->spec.original_command, hex, (unsigned long long)w->id);
         }else{
-            // worker doesnt have it yet, send the whole file
             e = send_blob(c, ++s->next_stream, 1, j->run, &j->spec.artifact, j->run_program->bytes.data);
-            log_line(&s->log, "SCHEDULER", 0, "Job %llu: sent %s (%llu bytes, sha256 %s) -> Worker %llu",
-                     (unsigned long long)j->id, j->spec.original_command,
-                     (unsigned long long)j->spec.artifact.size, hex, (unsigned long long)w->id);
+            log_line(&s->log, "SCHEDULER", 0, "Job %llu: sent %s (%llu bytes, sha256 %s) -> Worker %llu",(unsigned long long)j->id, j->spec.original_command, (unsigned long long)j->spec.artifact.size, hex, (unsigned long long)w->id);
             remember_cached(w, j->spec.artifact.digest);
         }
     }else if(e == OK){ // just a command name, the worker finds it in its PATH
         log_line(&s->log, "SCHEDULER", 0, "Job %llu: run by path %s on Worker %llu",
                  (unsigned long long)j->id, j->spec.original_command, (unsigned long long)w->id);
     }
-    // ASSIGN has the run id + the spec (command, ram, time limit...)
+    // ASSIGN has the run id + the spec
     Message m = {.type = ASSIGN};
     if(e == OK) e = put_run(&m.payload, j->run);
     if(e == OK) e = put_spec(&m.payload, &j->spec);
@@ -125,11 +163,106 @@ void worker_detach(Scheduler *s, WorkerRecord *w){
     schedule_request(s);
 }
 
+// the worker is dead so every job that was reserved on it needs a new plan. a cancel the user asked for is respected, preempt/migrate go back in the queue for free, and a real failure costs 1 attempt (3 attempts and its FAILED_PERMANENT)
+static void rescue_jobs(Scheduler *s, WorkerRecord *w, uint64_t now){
+    for(size_t i = 0; i < s->job_count; i++){
+        Job *j = s->jobs[i];
+        if(!j->reservation || j->worker != w){
+            continue;
+        }
+        // remember these first, release_run wipes the reservation
+        StopReason stop = j->stop_reason;
+        bool ran = j->counted_running;
+        release_run(s, j);
+        if(stop == STOP_CANCEL){
+            job_transition(s, j, CANCELLED, j->diagnosis[0] ? j->diagnosis : "cancelled", now);
+        }else if(stop == PREEMPT || stop == MIGRATE || !ran){
+            if(stop == MIGRATE){
+                j->avoid = w->id;
+            }
+            admission_return(s, j, "Worker lost before the run finished; no retry charged", now);
+        }else{
+            job_transition(s, j, LOST, "Worker declared DEAD", now);
+            if(j->attempt >= MAX_ATTEMPTS){
+                snprintf(j->diagnosis, sizeof j->diagnosis, "Retry limit exceeded after %u attempts", MAX_ATTEMPTS);
+                job_transition(s, j, FAILED_PERMANENT, j->diagnosis, now);
+            }else{
+                j->attempt++;
+                char why[96];
+                snprintf(why, sizeof why, "Retry after worker failure (attempt %u); latest checkpoint retained", j->attempt);
+                admission_return(s, j, why, now);
+            }
+        }
+    }
+}
+
+// runs on every loop turn. a worker that was quiet too long becomes SUSPECTED, and if it stays quiet it becomes DEAD and its jobs get rescued
+void worker_timers(Scheduler *s, uint64_t now){
+    for(size_t i = 0; i < s->worker_count; i++){
+        WorkerRecord *w = s->workers[i];
+        // dead is final, and a worker that left nicely (drain) is not a failure, so we dont look at those
+        if(w->health == DEAD || w->departed){
+            continue;
+        }
+        uint64_t silent = now > w->last_heartbeat ? now - w->last_heartbeat : 0;
+        if(silent >= DEAD_AFTER){
+            worker_transition(s, w, DEAD, "3 missed heartbeats");
+            // cut the connection too, anything it still sends is ignored anyway
+            if(w->peer){
+                connection_close(&w->peer->io, DISCONNECTED);
+            }
+            rescue_jobs(s, w, now);
+        }else if(silent >= SUSPECT_AFTER){
+            worker_transition(s, w, SUSPECTED, "missed heartbeat");
+        }
+    }
+}
+
+// a heartbeat from the worker: cpu load, how many jobs, then 1 telemetry record (ram, faults, cpu time) per running job. a good heartbeat resets the dead timer
+static Err heartbeat(Scheduler *s, WorkerRecord *w, Reader *r, uint64_t now){
+    uint32_t cpu = get_u32(r);
+    uint32_t count = get_u32(r);
+    // cpu is percent x100 so 10000 is the max. count cant be more than what the bytes left could hold (52 bytes each), or a bad count would make us loop for ages
+    if(r->error != OK || cpu > 10000 || count > (r->len - r->pos) / 52){
+        return PROTOCOL_ERROR;
+    }
+    for(uint32_t i = 0; i < count; i++){
+        Telemetry t = get_telemetry(r);
+        Job *j = job_find(s, t.run.job_id);
+        // only believe it if its for the run this worker really has right now (old runs send late stuff sometimes)
+        if(r->error == OK && j && j->reservation && j->worker == w && run_equal(j->run, t.run)){
+            uint64_t peak = j->telemetry.peak_rss_bytes;
+            j->telemetry = t;
+            // the peak can only go up
+            if(peak > t.peak_rss_bytes){
+                j->telemetry.peak_rss_bytes = peak;
+            }
+        }
+    }
+    if(reader_done(r) != OK){
+        return PROTOCOL_ERROR;
+    }
+    w->last_heartbeat = now;
+    w->cpu_load = cpu;
+    // it came back so its not suspected anymore (a draining worker goes back to DRAINING and not ALIVE, so it still gets no jobs)
+    if(w->health == SUSPECTED){
+        worker_transition(s, w, w->draining ? DRAINING : ALIVE, "heartbeat received");
+    }
+    return OK;
+}
+
 // everything a registered worker can send us
 Err worker_message(Scheduler *s, Peer *p, Frame *f, uint64_t now){
     WorkerRecord *w = p->worker;
+    // dead is final, so anything a dead worker still sends is ignored (returning an error closes the connection)
+    if(w->health == DEAD){
+        return DISCONNECTED;
+    }
     Reader r = {.data = f->payload.data, .len = f->payload.len};
     switch(f->type){
+    // every 2 sec, this is what keeps the worker alive
+    case HEARTBEAT:
+        return heartbeat(s, w, &r, now);
     case STARTED: {
         RunKey run = get_run(&r);
         if(reader_done(&r) != OK) return PROTOCOL_ERROR;

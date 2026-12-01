@@ -138,7 +138,6 @@ void owner_event(Scheduler *s, const char *owner, const char *format, ...);
 Err artifact_retain(Artifact *program);
 void artifact_release(Artifact *program);
 Err output_append(Scheduler *, RunKey, uint64_t, const uint8_t *, size_t);
-Err checkpoint_accept(Scheduler *, RunKey, uint64_t, const uint8_t *, size_t, uint64_t);
 // Pass the Peer as context for the first client frame.
 Err scheduler_client_login(void *context, Connection *connection, Frame *frame);
 Err scheduler_client_message(void *context, Connection *connection, Frame *frame);
@@ -150,6 +149,8 @@ Err handle_command(Peer *p, const Frame *frame, uint64_t now);
 Err worker_register(Scheduler *s, Peer *p, Frame *f, uint64_t now);
 Err worker_message(Scheduler *s, Peer *p, Frame *f, uint64_t now);
 void worker_detach(Scheduler *s, WorkerRecord *w);
+// runs every loop turn: quiet workers become SUSPECTED and then DEAD, and the jobs of a dead worker get rescued
+void worker_timers(Scheduler *s, uint64_t now);
 
 // log frames contain a job id followed by length-prefixed bytes
 Err logs_send(Scheduler *s, Peer *p, JobId id, bool follow);

@@ -170,6 +170,8 @@ int main(int argc, char **argv){
             if(e != OK) connection_close(&p->io, e);
         }
         if(fds[0].revents & POLLIN) accept_peers(&s);
+        // check if any worker was quiet for too long (SUSPECTED / DEAD)
+        worker_timers(&s, now);
         // run the scheduler when something changed, and at least once every second no matter what
         if(s.scheduling_requested || now - s.last_pass >= NS_PER_SECOND) schedule_pass(&s, now);
         // push out whatever we queued up for each peer
