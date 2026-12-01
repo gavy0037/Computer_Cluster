@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <dirent.h>
 #include <unistd.h>
 
 // finds the cache record for these executable bytes
@@ -64,6 +65,9 @@ Err cache_trim(Cache *c, const Digest *protect){
         if(unlink(e->path) < 0 && errno != ENOENT){
             return IO_ERROR;
         }
+        char hex[65];
+        digest_hex(e->ref.digest, hex);
+        if(c->log) log_line(c->log, "WORKER", c->worker_id, "Cache evicted %s-%s (least recently used)", e->ref.safe_basename, hex);
         *oldest = e->next;
         c->bytes -= e->ref.size;
         c->inventory_version++;
@@ -176,6 +180,9 @@ Err cache_receive(Cache *c, const BlobEvent *event){
     c->newest = entry;
     c->bytes = c->bytes - previous + entry->ref.size;
     c->inventory_version++;
+    char hex[65];
+    digest_hex(entry->ref.digest, hex);
+    if(c->log) log_line(c->log, "WORKER", c->worker_id, "Cache stored %s (%llu bytes)", hex, (unsigned long long)entry->ref.size);
     r->temporary[0] = 0;
     incoming_clear(r);
     return cache_trim(c, &entry->ref.digest);
@@ -214,11 +221,62 @@ Err cache_open(Cache *c, const char *directory, uint64_t limit){
     return OK;
 }
 
-// inventory reporting is still waiting for the worker registration feature
+// lists every cached digest for the scheduler,the caller frees out->data
 Err cache_inventory(const Cache *c, DigestVector *out){
-    (void)c;
     *out = (DigestVector){0};
+    size_t n = 0;
+    for(CacheEntry *e = c->entries; e; e = e->next) n++;
+    if(!n) return OK;
+    out->data = calloc(n, sizeof *out->data);
+    if(!out->data) return IO_ERROR;
+    for(CacheEntry *e = c->entries; e; e = e->next) out->data[out->len++] = e->ref.digest;
     return OK;
+}
+
+// rebuilds the records from <name>-<64 hex> files left by an earlier run,rehashing each one
+Err cache_scan(Cache *c){
+    DIR *d = opendir(c->directory);
+    if(!d) return IO_ERROR;
+    for(struct dirent *p = readdir(d); p; p = readdir(d)){
+        size_t n = strlen(p->d_name);
+        Digest digest;
+        char hex[65];
+        if(p->d_name[0] == '.' || n < 66 || p->d_name[n - 65] != '-') continue;
+        memcpy(hex, p->d_name + n - 64, 65);
+        if(digest_parse(hex, &digest) != OK || find_entry(c, digest)) continue;
+        CacheEntry *e = calloc(1, sizeof *e);
+        if(!e) break;
+        if(snprintf(e->path, sizeof e->path, "%s/%s", c->directory, p->d_name) >= (int)sizeof e->path){
+            free(e);
+            continue;
+        }
+        int fd = open(e->path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        Sha256 h;
+        sha256_init(&h);
+        uint8_t bytes[TRANSFER_CHUNK_BYTES];
+        ssize_t got = 0;
+        while(fd >= 0){
+            got = read(fd, bytes, sizeof bytes);
+            if(got < 0 && errno == EINTR) continue;
+            if(got <= 0) break;
+            sha256_update(&h, bytes, (size_t)got);
+            e->ref.size += (uint64_t)got;
+        }
+        if(fd >= 0) close(fd);
+        if(fd < 0 || got < 0 || !digest_equal(sha256_finish(&h), digest)){
+            unlink(e->path); // a damaged file must never become a cache hit
+            free(e);
+            continue;
+        }
+        e->ref.digest = digest;
+        snprintf(e->ref.safe_basename, sizeof e->ref.safe_basename, "%.*s", (int)(n - 65), p->d_name);
+        e->next = c->entries;
+        c->entries = e;
+        c->bytes += e->ref.size;
+    }
+    closedir(d);
+    c->inventory_version++;
+    return cache_trim(c, NULL);
 }
 
 // frees the cache records and partial transfer,stored executables stay on disk

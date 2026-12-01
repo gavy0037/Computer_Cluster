@@ -57,6 +57,18 @@ static bool parse_options(Worker *w, int argc, char **argv){
     return seen == 3;
 }
 
+// sends the full list of cached hashes,after registration and after every eviction
+static void send_inventory(Worker *w){
+    DigestVector v;
+    if(cache_inventory(&w->cache, &v) != OK) return;
+    Message m = {.type = CACHE_ITEMS};
+    Err e = put_u32(&m.payload, (uint32_t)v.len);
+    for(size_t i = 0; e == OK && i < v.len; i++) e = put_raw(&m.payload, v.data[i].bytes, DIGEST_BYTES);
+    if(e == OK && net_enqueue(&w->io, &m, TX_CONTROL) == OK) w->sent_inventory = w->cache.inventory_version;
+    frame_free(&m);
+    free(v.data);
+}
+
 // cpu load,running count and live telemetry of every running job
 static void send_heartbeat(Worker *w){
     uint32_t live = 0;
@@ -118,6 +130,7 @@ static Err on_frame(void *context, Connection *c, Frame *f){
                  (unsigned long long)w->id, w->capacity.cores,
                  (unsigned long long)(w->capacity.ram_bytes / BYTES_PER_MIB), w->capacity.gpus);
         log_line(&w->log, "WORKER", w->id, "Heartbeat active. Waiting for jobs...");
+        send_inventory(w);
         return OK;
     }
     case ASSIGN: {
@@ -227,6 +240,7 @@ int main(int argc, char **argv){
     if(mb && !parse_number(mb, true, UINT64_MAX / BYTES_PER_MIB, &limit_mb)) limit_mb = 512;
     Err e = cache_open(&w.cache, dir && *dir ? dir : "cache", limit_mb * BYTES_PER_MIB);
     w.cache.log = &w.log;
+    if(e == OK) e = cache_scan(&w.cache);
     if(e != OK){
         log_line(&w.log, "WORKER", 0, "ERROR: cannot use cache directory %s (in use by another worker?)", dir ? dir : "cache");
         log_close(&w.log);
@@ -283,6 +297,7 @@ int main(int argc, char **argv){
             }
             if(w.id){
                 runs_tick(&w, now);
+                if(w.cache.inventory_version != w.sent_inventory) send_inventory(&w);
                 if(now >= w.next_heartbeat){
                     send_heartbeat(&w);
                     w.next_heartbeat = deadline_after(now, 2 * NS_PER_SECOND);
