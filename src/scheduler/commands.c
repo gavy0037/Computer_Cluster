@@ -139,6 +139,26 @@ static Err logs(Peer *p, Job *j, bool follow) {
     return error;
 }
 
+// "cancel N": a job that is still waiting is cancelled right away. a running one gets a STOP and only becomes CANCELLED later, when the worker says the process is really dead (the resources come back after that, not before)
+static Err cancel(Peer *p, Job *j, uint64_t now) {
+    // already over, or somebody asked for the cancel before us = nothing left to do
+    if (job_terminal(j->state) || j->stop_reason == STOP_CANCEL) {
+        return reply_error(p, ALREADY_TERMINAL, ST_NONE, 0, "Job %llu is already finished or being cancelled.",
+                           (unsigned long long)j->id);
+    }
+    // write down who asked, the diagnosis and the owners event both show this name
+    snprintf(j->requester, sizeof j->requester, "%s", p->user);
+    snprintf(j->diagnosis, sizeof j->diagnosis, "Cancellation requested by %s", p->user);
+    Err error = reply(p, CANCEL_REPLY, "Cancellation requested for Job %llu by %s.", (unsigned long long)j->id, p->user);
+    // reservation = a worker has it already (or its on its way), so the worker has to kill it
+    if (j->reservation) {
+        send_stop(j, STOP_CANCEL);
+    } else {
+        job_transition(p->scheduler, j, CANCELLED, j->diagnosis, now);
+    }
+    return error;
+}
+
 static Err lookup_job(Peer *p, uint64_t id, Job **out) {
     if (!id) {
         return reply_error(p, INVALID_ARGUMENT, ST_NONE, 0, "Job ID must be positive.");
@@ -223,7 +243,7 @@ Err handle_command(Peer *p, const Frame *frame, uint64_t now) {
                  (unsigned long long)id);
         Job *j = NULL;
         Err error = lookup_job(p, id, &j);
-        return error != OK ? error : status(p, j);
+        return j ? status(p, j) : error; // no job = lookup_job already sent the error reply
     }
     case LOGS_REQ: {
         uint64_t id = get_u64(&r);
@@ -240,7 +260,7 @@ Err handle_command(Peer *p, const Frame *frame, uint64_t now) {
                  follow ? " -f" : "");
         Job *j = NULL;
         Err error = lookup_job(p, id, &j);
-        return error != OK ? error : logs(p, j, follow != 0);
+        return j ? logs(p, j, follow != 0) : error;
     }
     case CANCEL_REQ: {
         uint64_t id = get_u64(&r);
@@ -255,8 +275,7 @@ Err handle_command(Peer *p, const Frame *frame, uint64_t now) {
                  (unsigned long long)id);
         Job *j = NULL;
         Err error = lookup_job(p, id, &j);
-        return error != OK ? error
-                           : reply_error(p, BAD_STATE, ST_NONE, 0, "cancel is not yet implemented.");
+        return j ? cancel(p, j, now) : error;
     }
     case MIGRATE_REQ: {
         uint64_t id = get_u64(&r);
@@ -271,8 +290,7 @@ Err handle_command(Peer *p, const Frame *frame, uint64_t now) {
                  (unsigned long long)id);
         Job *j = NULL;
         Err error = lookup_job(p, id, &j);
-        return error != OK ? error
-                           : reply_error(p, BAD_STATE, ST_NONE, 0, "migrate is not yet implemented.");
+        return j ? reply_error(p, BAD_STATE, ST_NONE, 0, "migrate is not yet implemented.") : error;
     }
     default:
         return PROTOCOL_ERROR;

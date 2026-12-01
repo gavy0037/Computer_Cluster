@@ -125,6 +125,27 @@ Err send_assignment(Scheduler *s, Job *j, WorkerRecord *w, uint64_t now){
     return e;
 }
 
+// asks the worker to stop a run (cancel, preempt or migrate). we write the request on the job FIRST, even if the worker is gone, so if it dies later the rescue code still knows what the user wanted
+Err send_stop(Job *j, StopReason reason){
+    // a cancel is allowed to replace an older stop request, nothing else is
+    if(j->stop_reason == STOP_NONE || reason == STOP_CANCEL){
+        j->stop_reason = reason;
+    }
+    if(!j->worker || !j->worker->peer){
+        return DISCONNECTED;
+    }
+    Message m = {.type = STOP};
+    Err e = put_run(&m.payload, j->run);
+    if(e == OK){
+        e = put_u16(&m.payload, reason);
+    }
+    if(e == OK){
+        e = net_enqueue(&j->worker->peer->io, &m, TX_CONTROL);
+    }
+    frame_free(&m);
+    return e;
+}
+
 // a worker says hi. we give it an id (1001 first, then 1002...), remember its cores/ram/gpu and tell it the id
 Err worker_register(Scheduler *s, Peer *p, Frame *f, uint64_t now){
     Reader r = {.data = f->payload.data, .len = f->payload.len};
@@ -289,6 +310,21 @@ Err worker_message(Scheduler *s, Peer *p, Frame *f, uint64_t now){
         return OK;
     }
     // anything else (heartbeats etc) isnt handled yet, so we just drop the connection
+    // the worker wants to leave. it gets no new jobs from now on, but the ones it has keep running normally
+    case DRAIN_BEGIN:
+        if(reader_done(&r) != OK){
+            return PROTOCOL_ERROR;
+        }
+        w->draining = true;
+        worker_transition(s, w, DRAINING, "requested locally");
+        return OK;
+    // all its jobs are finished and it is about to disconnect. leaving like this is NOT a failure, so the timers skip it and nothing gets rescued
+    case DRAIN_DONE:
+        if(reader_done(&r) != OK){
+            return PROTOCOL_ERROR;
+        }
+        w->departed = true;
+        return OK;
     default:
         return PROTOCOL_ERROR;
     }

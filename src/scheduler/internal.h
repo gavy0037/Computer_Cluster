@@ -151,6 +151,8 @@ Err worker_message(Scheduler *s, Peer *p, Frame *f, uint64_t now);
 void worker_detach(Scheduler *s, WorkerRecord *w);
 // runs every loop turn: quiet workers become SUSPECTED and then DEAD, and the jobs of a dead worker get rescued
 void worker_timers(Scheduler *s, uint64_t now);
+// tells the worker to stop a run (cancel, preempt or migrate). the request is saved on the job even if the worker is not reachable
+Err send_stop(Job *j, StopReason reason);
 
 // log frames contain a job id followed by length-prefixed bytes
 Err logs_send(Scheduler *s, Peer *p, JobId id, bool follow);
