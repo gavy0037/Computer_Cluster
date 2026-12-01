@@ -1,0 +1,233 @@
+#include "internal.h"
+#include <errno.h>
+#include <poll.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t terminated;
+
+static void on_signal(int number){
+    (void)number;
+    terminated = 1;
+}
+
+static bool parse_number(const char *s, bool positive, uint64_t max, uint64_t *out){
+    char *end;
+    if(!*s || *s == '-') return false;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 10);
+    if(errno || *end || v > max || (positive && !v)) return false;
+    *out = v;
+    return true;
+}
+
+// ./worker [<scheduler_ip> <scheduler_port>] -cores <num> -ram <MB> [-gpu <num>] [-discovery-port <port>]
+static bool parse_options(Worker *w, int argc, char **argv){
+    int i = 1;
+    uint64_t v;
+    unsigned seen = 0;
+    if(i < argc && argv[i][0] != '-'){
+        if(i + 1 >= argc || strlen(argv[i]) >= sizeof w->fallback.ip || !parse_number(argv[i + 1], true, 65535, &v)) return false;
+        strcpy(w->fallback.ip, argv[i]);
+        w->fallback.port = (uint16_t)v;
+        w->has_fallback = true;
+        i += 2;
+    }
+    for(; i < argc; i += 2){
+        if(i + 1 >= argc) return false;
+        const char *f = argv[i];
+        if(!strcmp(f, "-cores") && parse_number(argv[i + 1], true, UINT32_MAX, &v)){
+            w->capacity.cores = (uint32_t)v;
+            seen |= 1;
+        }else if(!strcmp(f, "-ram") && parse_number(argv[i + 1], true, UINT64_MAX / BYTES_PER_MIB, &v)){
+            w->capacity.ram_bytes = v * BYTES_PER_MIB;
+            seen |= 2;
+        }else if(!strcmp(f, "-gpu") && parse_number(argv[i + 1], false, UINT32_MAX, &v)){
+            w->capacity.gpus = (uint32_t)v;
+        }else if(!strcmp(f, "-discovery-port") && parse_number(argv[i + 1], true, 65535, &v)){
+            w->discovery_port = (uint16_t)v;
+        }else{
+            return false;
+        }
+    }
+    return seen == 3;
+}
+
+// blob frames: executables go to the cache
+static Err on_blob(Worker *w, Frame *f, Reader *r){
+    BlobEvent ev = {.type = f->type, .stream = get_u64(r)};
+    if(f->type == BLOB_BEGIN){
+        ev.kind = get_u16(r);
+        ev.run = get_run(r);
+        Err e = get_artifact(r, &ev.ref);
+        if(e == OK) e = reader_done(r);
+        if(e != OK) return e;
+        return cache_receive(&w->cache, &ev) == OK ? OK : PROTOCOL_ERROR;
+    }
+    Buffer bytes = {0};
+    if(f->type == BLOB_CHUNK){
+        ev.offset = get_u64(r);
+        if(get_bytes(r, &bytes, TRANSFER_CHUNK_BYTES) != OK || reader_done(r) != OK){
+            buffer_free(&bytes);
+            return PROTOCOL_ERROR;
+        }
+        ev.bytes = bytes.data;
+        ev.length = bytes.len;
+    }else{
+        ev.total = get_u64(r);
+        get_raw(r, ev.ref.digest.bytes, DIGEST_BYTES);
+        if(reader_done(r) != OK) return PROTOCOL_ERROR;
+    }
+    if(cache_receive(&w->cache, &ev) != OK){
+        log_line(&w->log, "WORKER", w->id, "Executable transfer rejected (hash mismatch or cache I/O error)");
+    }
+    buffer_free(&bytes);
+    return OK; // the job then reports a cache miss instead of dropping the session
+}
+
+static Err on_frame(void *context, Connection *c, Frame *f){
+    Worker *w = context;
+    (void)c;
+    Reader r = {.data = f->payload.data, .len = f->payload.len};
+    switch(f->type){
+    case REGISTER_OK: {
+        w->id = get_u64(&r);
+        if(reader_done(&r) != OK) return PROTOCOL_ERROR;
+        w->cache.worker_id = w->id;
+        log_line(&w->log, "WORKER", w->id, "Registered successfully. ID: %llu. Capacity: %u Cores, %lluMB RAM, %u GPU.",
+                 (unsigned long long)w->id, w->capacity.cores,
+                 (unsigned long long)(w->capacity.ram_bytes / BYTES_PER_MIB), w->capacity.gpus);
+        log_line(&w->log, "WORKER", w->id, "Heartbeat active. Waiting for jobs...");
+        return OK;
+    }
+    case ASSIGN: {
+        RunKey key = get_run(&r);
+        JobSpec spec = {0};
+        Err e = get_spec(&r, &spec);
+        if(e == OK) e = reader_done(&r);
+        if(e != OK){
+            job_spec_free(&spec);
+            return PROTOCOL_ERROR;
+        }
+        if(run_find(w, key)){
+            job_spec_free(&spec);
+            return OK; // duplicate after a cache miss retransfer
+        }
+        log_line(&w->log, "WORKER", w->id, "Job %llu ASSIGNED, forking... (%s)",
+                 (unsigned long long)key.job_id, spec.original_command);
+        run_start(w, key, &spec);
+        job_spec_free(&spec);
+        return OK;
+    }
+    case BLOB_BEGIN:
+    case BLOB_CHUNK:
+    case BLOB_END:
+        return on_blob(w, f, &r);
+    case MSG_ERROR: {
+        ErrorDetail d = {0};
+        get_status(&r, &d);
+        log_line(&w->log, "WORKER", w->id, "Scheduler error: %s", d.text);
+        return OK;
+    }
+    default:
+        return PROTOCOL_ERROR;
+    }
+}
+
+int main(int argc, char **argv){
+    Worker w = {.io.fd = -1, .io.closed = true, .discovery_port = 9999};
+    if(!parse_options(&w, argc, argv)){
+        fprintf(stderr, "Usage: ./worker [<scheduler_ip> <scheduler_port>] -cores <num> -ram <MB> [-gpu <num>] [-discovery-port <port>]\n");
+        return 1;
+    }
+    log_init(&w.log);
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    HardwareInfo hw;
+    if(platform_hardware(&hw) == OK){
+        if(w.capacity.cores > hw.cores){
+            log_line(&w.log, "WORKER", 0, "WARNING: Clamping cores from %u to %u (physical capacity).", w.capacity.cores, hw.cores);
+            w.capacity.cores = hw.cores;
+        }
+        uint64_t real = hw.ram_bytes / BYTES_PER_MIB * BYTES_PER_MIB;
+        if(w.capacity.ram_bytes > real){
+            log_line(&w.log, "WORKER", 0, "WARNING: Clamping RAM from %lluMB to %lluMB (physical capacity).",
+                     (unsigned long long)(w.capacity.ram_bytes / BYTES_PER_MIB), (unsigned long long)(real / BYTES_PER_MIB));
+            w.capacity.ram_bytes = real;
+        }
+    }
+    w.root = geteuid() == 0;
+    if(w.root){
+        struct passwd *nobody = getpwnam("nobody");
+        if(!nobody || nobody->pw_uid == 0){
+            log_line(&w.log, "WORKER", 0, "ERROR: No unprivileged nobody account; refusing to run jobs as root.");
+            log_close(&w.log);
+            return 1;
+        }
+        w.nobody_uid = nobody->pw_uid;
+        w.nobody_gid = nobody->pw_gid;
+    }else{
+        log_line(&w.log, "WORKER", 0, "WARNING: Worker is not root; jobs run without privilege-dropping or chown. Use sudo for isolation.");
+    }
+    const char *dir = getenv("OSN_CACHE_DIR");
+    const char *mb = getenv("OSN_CACHE_SIZE_MB");
+    uint64_t limit_mb = 512;
+    if(mb && !parse_number(mb, true, UINT64_MAX / BYTES_PER_MIB, &limit_mb)) limit_mb = 512;
+    Err e = cache_open(&w.cache, dir && *dir ? dir : "cache", limit_mb * BYTES_PER_MIB);
+    w.cache.log = &w.log;
+    if(e != OK){
+        log_line(&w.log, "WORKER", 0, "ERROR: cannot use cache directory %s (in use by another worker?)", dir ? dir : "cache");
+        log_close(&w.log);
+        return 1;
+    }
+    log_line(&w.log, "WORKER", 0, "Cache: %s (limit %lluMB)", w.cache.directory, (unsigned long long)limit_mb);
+    int status = 0;
+    while(!terminated){
+        log_line(&w.log, "WORKER", 0, "Looking for scheduler via UDP discovery (port %u)...", w.discovery_port);
+        log_pump(&w.log);
+        Endpoint at;
+        e = find_scheduler(w.discovery_port, w.has_fallback ? &w.fallback : NULL, &at);
+        if(e == OK_ALREADY) log_line(&w.log, "WORKER", 0, "No discovery reply, using fallback %s:%u.", at.ip, at.port);
+        else if(e == OK) log_line(&w.log, "WORKER", 0, "Scheduler found at %s:%u.", at.ip, at.port);
+        else{
+            log_line(&w.log, "WORKER", 0, "ERROR: Discovery failed after 3 attempts; no fallback address.");
+            status = 1;
+            break;
+        }
+        e = tcp_connect(at, &w.io, 4u << 20);
+        if(e != OK && e != WOULD_BLOCK){
+            log_line(&w.log, "WORKER", 0, "ERROR: Cannot connect to %s:%u.", at.ip, at.port);
+            poll(NULL, 0, 1000);
+            continue;
+        }
+        w.id = 0;
+        w.cache.worker_id = 0;
+        Message m = {.type = WORKER_REGISTER};
+        if(put_resource(&m.payload, w.capacity) == OK) net_enqueue(&w.io, &m, TX_CONTROL);
+        frame_free(&m);
+        uint64_t now = 0;
+        while(!w.io.closed && !terminated){
+            struct pollfd fds[2] = {
+                {.fd = w.io.fd, .events = (short)connection_events(&w.io)},
+                {.fd = w.log.pending.len ? STDOUT_FILENO : -1, .events = POLLOUT},
+            };
+            if(poll(fds, 2, 100) < 0 && errno != EINTR) break;
+            if(fds[0].revents && connection_service(&w.io, fds[0].revents, on_frame, &w) != OK) break;
+            monotonic_now(&now);
+            if(w.id) runs_tick(&w, now);
+            if(!w.io.closed && flush_tx(&w.io) != OK) break;
+            log_pump(&w.log);
+        }
+        connection_close(&w.io, DISCONNECTED);
+        log_line(&w.log, "WORKER", w.id, "Scheduler connection lost.");
+        break; // CP 2.1 replaces this with kill-all and re-registration
+    }
+    cache_close(&w.cache);
+    while(log_close(&w.log) == WOULD_BLOCK) poll(NULL, 0, 10);
+    return status;
+}
