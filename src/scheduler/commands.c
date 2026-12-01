@@ -1,20 +1,126 @@
 #include "internal.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 
+// printf into a growing buffer, this is how we build the multi line replies (nodes, status)
+static void add(Buffer *b, const char *format, ...) {
+    char line[1024];
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    if (n > 0) {
+        buffer_append(b, line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+    }
+}
+
+// sends the whole built up text as 1 reply. we put a 0 at the end so its a proper c string, and free the buffer
+static Err send_buffer(Peer *p, uint16_t type, Buffer *b) {
+    char zero = 0;
+    Err error = buffer_append(b, &zero, 1);
+    if (error == OK) {
+        error = send_text(&p->io, type, (char *)b->data);
+    }
+    buffer_free(b);
+    if (error != OK) {
+        connection_close(&p->io, error);
+    }
+    return error;
+}
+
+// "submit": admission_begin does all the checking (queue full? bad flags?) and fills "why" if it says no
 static Err submit(Peer *p, const SubmitRequest *request, uint64_t now) {
-    (void)request;
-    (void)now;
-    return reply_error(p, BAD_STATE, ST_NONE, 0, "submit is not yet implemented.");
+    ErrorDetail why = {0};
+    JobId id;
+    Err error = admission_begin(p->scheduler, p->user, request, now, &why, &id);
+    if (error != OK) {
+        return reply_error(p, error, ST_NONE, 0, "%s", why.text);
+    }
+    return reply(p, SUBMIT_REPLY, "Job submitted. Job ID assigned: %llu", (unsigned long long)id);
 }
 
+// "nodes": a table of all the workers with free/total cores, ram and gpus. dead workers and ones that left after draining are hidden
 static Err nodes(Peer *p) {
-    return reply_error(p, BAD_STATE, ST_NONE, 0, "nodes is not yet implemented.");
+    Scheduler *s = p->scheduler;
+    Buffer b = {0};
+    add(&b, "--- Cluster Status ---\n%-6s %-10s %-20s %-20s %-18s %-5s %s\n", "ID", "Status", "Cores (Free/Total)",
+        "RAM MB (Free/Total)", "GPU (Free/Total)", "Jobs", "CPU");
+    for (size_t i = 0; i < s->worker_count; i++) {
+        WorkerRecord *w = s->workers[i];
+        if (w->departed || w->health == DEAD) {
+            continue;
+        }
+        // these are in the same order as the WorkerState enum, thats why "?" is first
+        static const char *names[] = {"?", "ALIVE", "SUSPECTED", "DEAD", "DRAINING"};
+        Resource f = worker_free(w);
+        char cores[32], ram[32], gpu[32];
+        snprintf(cores, sizeof cores, "%u / %u", f.cores, w->capacity.cores);
+        snprintf(ram, sizeof ram, "%llu / %llu", (unsigned long long)(f.ram_bytes / BYTES_PER_MIB),
+                 (unsigned long long)(w->capacity.ram_bytes / BYTES_PER_MIB));
+        snprintf(gpu, sizeof gpu, "%u / %u", f.gpus, w->capacity.gpus);
+        // cpu_load is percent x100, so /100 gives the normal percent
+        add(&b, "%-6llu %-10s %-20s %-20s %-18s %-5u %u%%\n", (unsigned long long)w->id, names[w->health], cores, ram,
+            gpu, w->running, w->cpu_load / 100);
+    }
+    add(&b, "----------------------");
+    return send_buffer(p, NODES_REPLY, &b);
 }
 
+// "status N": prints everything about one job. what shows up depends on the state (ram only while its running etc)
 static Err status(Peer *p, Job *j) {
-    (void)j;
-    return reply_error(p, BAD_STATE, ST_NONE, 0, "status is not yet implemented.");
+    Scheduler *s = p->scheduler;
+    uint64_t now = 0;
+    monotonic_now(&now);
+    // t = the last numbers the worker sent us (ram, page faults, cpu time)
+    Telemetry *t = &j->telemetry;
+    Buffer b = {0};
+    add(&b, "Job %llu [%s]\n  User: %s\n  Command: %s\n", (unsigned long long)j->id, job_state_name(j->state),
+        j->owner, j->spec.original_command);
+    add(&b, "  Resources: %u cores, %lluMB RAM, %u GPU; time %us; priority %u\n", j->spec.resources.cores,
+        (unsigned long long)(j->spec.resources.ram_bytes / BYTES_PER_MIB), j->spec.resources.gpus,
+        j->spec.time_seconds, j->spec.base_priority);
+    add(&b, "  Attempt: %u/%u\n", j->attempt, MAX_ATTEMPTS);
+    // live ram only makes sense while its running
+    if (j->state == RUNNING && (t->valid_mask & VALID_RSS)) {
+        add(&b, "  - Current RAM: %.1fMB / %lluMB Limit\n", t->rss_bytes / 1048576.0,
+            (unsigned long long)(j->spec.resources.ram_bytes / BYTES_PER_MIB));
+    }
+    // valid_mask says wich of these numbers we actualy got
+    if (t->valid_mask & VALID_PEAK) {
+        add(&b, "  - Peak RAM: %.1fMB\n", t->peak_rss_bytes / 1048576.0);
+    }
+    if (t->valid_mask & VALID_FAULTS) {
+        add(&b, "  - Page Faults: %llu\n", (unsigned long long)t->faults);
+    }
+    if (t->valid_mask & VALID_CPU) {
+        add(&b, "  - CPU Time: %.1fs\n", t->cpu_us / 1e6);
+    }
+    add(&b, "  Group: %llu; Preemptible: %s\n", (unsigned long long)j->spec.group_id, j->spec.preemptible ? "yes" : "no");
+    add(&b, "  Diagnosis: %s\n", j->diagnosis[0] ? j->diagnosis : "None");
+    // checkpoint = saved progress of the job (only if it makes them, M4). age = how long ago it got saved
+    if (j->checkpoint_seq) {
+        add(&b, "  Checkpoint: #%llu, %zu bytes, age %.1fs\n", (unsigned long long)j->checkpoint_seq,
+            j->checkpoint.len, (now - j->checkpoint_at) / 1e9);
+    } else {
+        add(&b, "  Checkpoint: None\n");
+    }
+    // only shows up if the job is waiting on other jobs (M3)
+    if (j->spec.dependency_ids.len) {
+        add(&b, "  Depends on:");
+        for (size_t i = 0; i < j->spec.dependency_ids.len; i++) {
+            Job *d = job_find(s, j->spec.dependency_ids.data[i]);
+            add(&b, " %llu(%s)", (unsigned long long)d->id, job_state_name(d->state));
+        }
+        add(&b, "\n");
+    }
+    // last line says wich worker has the job, or "None" while its just sitting in the queue
+    if (j->worker) {
+        add(&b, "[Job %llu] Assigned to: Worker %llu", (unsigned long long)j->id, (unsigned long long)j->worker->id);
+    } else {
+        add(&b, "[Job %llu] Assigned to: None", (unsigned long long)j->id);
+    }
+    return send_buffer(p, STATUS_REPLY, &b);
 }
 
 static Err logs(Peer *p, Job *j, bool follow) {

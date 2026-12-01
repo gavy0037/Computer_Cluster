@@ -20,6 +20,7 @@ struct Peer {
     Connection io;
     Scheduler *scheduler;
     char user[USERNAME_BYTES];
+    WorkerRecord *worker; // only set if this connection is a worker (set when it regsiters). clients leave it NULL
     JobId following; // zero when this client is not following a job
     Peer *next; // next connected client in the scheduler list
 };
@@ -42,6 +43,8 @@ typedef struct WorkerRecord{
     // attached means if it's attached to out scheduler
     // departed means that that this worker's departure occred nicely
     uint32_t cpu_load , running; // load percent and count of running jobs on this worker
+    Peer *peer; // the connection to this worker, NULL once it drops
+    uint64_t last_heartbeat; // when we last heard a heartbeat from it (used to spot dead workers, M2)
     Digest *cached; // executable hashes the worker reported in its inventory
     size_t cached_count;
 
@@ -70,6 +73,8 @@ struct Job {
     char diagnosis[256] , last_reason[256];
     WorkerId avoid; // migration source worker to avoid when another one fits
     uint64_t checkpoint_seq; // number of the latest stored checkpoint
+    Buffer checkpoint; // the actual saved progress bytes of the job (only the latest one)
+    uint64_t checkpoint_at; // when it got saved, used for the "age" in status
 
 };
 
@@ -88,6 +93,8 @@ struct Scheduler {
 
     uint64_t next_job, next_worker, next_run, next_stream, next_event;
     uint64_t last_pass; // monotonic time of the last scheduling pass
+    uint16_t port; // the tcp port we listen on (also what we tell ppl over udp discovery)
+    int listen_fd, discovery_fd; // the 2 sockets: tcp for connections, udp for the "where r u" questions
 };
 
 Err store_pointer(void *items, size_t *len, size_t *cap, void *item, void **out);
@@ -139,6 +146,10 @@ Err reply(Peer *p, uint16_t type, const char *format, ...) __attribute__((format
 Err reply_error(Peer *p, Err code, ErrorStage stage, int saved, const char *format, ...)
     __attribute__((format(printf, 5, 6)));
 Err handle_command(Peer *p, const Frame *frame, uint64_t now);
+// worker side (workers.c): register, then everything a registered worker sends, and what to do when it disconnects
+Err worker_register(Scheduler *s, Peer *p, Frame *f, uint64_t now);
+Err worker_message(Scheduler *s, Peer *p, Frame *f, uint64_t now);
+void worker_detach(Scheduler *s, WorkerRecord *w);
 
 // log frames contain a job id followed by length-prefixed bytes
 Err logs_send(Scheduler *s, Peer *p, JobId id, bool follow);

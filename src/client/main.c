@@ -98,6 +98,33 @@ static bool read_username(char *out, size_t capacity) {
     return true;
 }
 
+// turns ./prog into an absolute path using the clients folder. the scheduler can be running somewhere else, so a relative path would point at the wrong place. bare names like "ls" are left alone
+static Err absolute_binary(SubmitRequest *r) {
+    if (!strchr(r->binary, '/') || r->binary[0] == '/') {
+        return OK;
+    }
+    const char *rel = r->binary;
+    while (rel[0] == '.' && rel[1] == '/') {
+        rel += 2; // ./prog -> prog
+    }
+    char cwd[MAX_PATH_BYTES];
+    if (!getcwd(cwd, sizeof cwd)) {
+        return IO_ERROR;
+    }
+    size_t n = strlen(cwd) + strlen(rel) + 2;
+    char *path = n > MAX_PATH_BYTES ? NULL : malloc(n);
+    if (!path) {
+        return LIMIT_ERROR;
+    }
+    if (snprintf(path, n, "%s/%s", cwd, rel) >= (int)n) {
+        free(path);
+        return LIMIT_ERROR;
+    }
+    free(r->binary);
+    r->binary = path;
+    return OK;
+}
+
 static Err client_message(void *context, Connection *connection, Frame *frame) {
     (void)connection;
     Client *c = context;
@@ -121,7 +148,7 @@ static Err client_message(void *context, Connection *connection, Frame *frame) {
             buffer_free(&data);
             return err;
         }
-        if (frame->type == LOG_DATA) {
+        if (frame->type == LOGS_BEGIN || frame->type == LOG_DATA) { // BEGIN carries the "--- Job N output ---" header line
             if (data.len) {
                 fwrite(data.data, 1, data.len, stdout);
                 fflush(stdout);
@@ -180,10 +207,10 @@ static Err client_message(void *context, Connection *connection, Frame *frame) {
         printf("[Client] Connected to Scheduler.\nLogged in as %s.\n", text);
         prompt(c);
     } else if (frame->type == EVENT) {
-        printf("\n[Event] %s\n", text);
+        printf("%s[Event] %s\n", c->interactive && !c->following ? "\n" : "", text); // blank line only on a terminal
         prompt(c);
     } else {
-        printf("[Client] %s\n", text);
+        printf(strchr(text, '\n') ? "%s\n" : "[Client] %s\n", text); // tables go untagged, 1 liners get the tag
         if (!strncmp(text, "ERROR:", 6))
             c->following = false;
         prompt(c);
@@ -225,7 +252,9 @@ static void command(Client *c, const char *line) {
         break;
     case CMD_SUBMIT:
         m.type = SUBMIT_REQ;
-        send_err = put_submit(&m.payload, &cmd.submit);
+        send_err = absolute_binary(&cmd.submit); // fix the path first, then encode
+        if (send_err == OK)
+            send_err = put_submit(&m.payload, &cmd.submit);
         if (send_err == OK)
             send_err = net_enqueue(&c->connection, &m, TX_CONTROL);
         break;
