@@ -134,6 +134,11 @@ Err output_append(Scheduler *, RunKey, uint64_t, const uint8_t *, size_t);
 Err checkpoint_accept(Scheduler *, RunKey, uint64_t, const uint8_t *, size_t, uint64_t);
 // Pass the Peer as context for the first client frame.
 Err scheduler_client_login(void *context, Connection *connection, Frame *frame);
+Err scheduler_client_message(void *context, Connection *connection, Frame *frame);
+Err reply(Peer *p, uint16_t type, const char *format, ...) __attribute__((format(printf, 3, 4)));
+Err reply_error(Peer *p, Err code, ErrorStage stage, int saved, const char *format, ...)
+    __attribute__((format(printf, 5, 6)));
+Err handle_command(Peer *p, const Frame *frame, uint64_t now);
 
 // log frames contain a job id followed by length-prefixed bytes
 Err logs_send(Scheduler *s, Peer *p, JobId id, bool follow);

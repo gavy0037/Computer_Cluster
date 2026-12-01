@@ -15,7 +15,7 @@ typedef struct {
     Endpoint fallback;
     uint16_t discovery_port;
     bool logged_in, following, interactive, quit;
-    double last_received;
+    uint64_t last_received;
 } Client;
 static volatile sig_atomic_t interrupted, terminated;
 static void on_signal(int number) {
@@ -98,8 +98,173 @@ static bool read_username(char *out, size_t capacity) {
     return true;
 }
 
+static Err client_message(void *context, Connection *connection, Frame *frame) {
+    (void)connection;
+    Client *c = context;
+    Err time_err = monotonic_now(&c->last_received);
+    if (time_err != OK)
+        return time_err;
+    Reader r = {.data = frame->payload.data, .len = frame->payload.len};
+
+    if (!c->logged_in && frame->type != LOGIN_OK && frame->type != MSG_ERROR)
+        return PROTOCOL_ERROR;
+    if (c->logged_in && frame->type == LOGIN_OK)
+        return PROTOCOL_ERROR;
+
+    if (frame->type == LOGS_BEGIN || frame->type == LOG_DATA || frame->type == LOGS_END) {
+        (void)get_u64(&r);
+        Buffer data = {0};
+        Err err = get_bytes(&r, &data, MAX_FRAME_BYTES);
+        if (err == OK)
+            err = reader_done(&r);
+        if (err != OK) {
+            buffer_free(&data);
+            return err;
+        }
+        if (frame->type == LOG_DATA) {
+            if (data.len) {
+                fwrite(data.data, 1, data.len, stdout);
+                fflush(stdout);
+            }
+        } else if (frame->type == LOGS_END) {
+            c->following = false;
+            if (data.len) {
+                putchar('\n');
+                fwrite(data.data, 1, data.len, stdout);
+                if (data.data[data.len - 1] != '\n')
+                    putchar('\n');
+            } else {
+                putchar('\n');
+            }
+            prompt(c);
+            fflush(stdout);
+        }
+        buffer_free(&data);
+        return OK;
+    }
+
+    if (frame->type == MSG_ERROR) {
+        ErrorDetail detail = {0};
+        Err err = get_status(&r, &detail);
+        if (err == OK)
+            err = reader_done(&r);
+        if (err != OK)
+            return err;
+        c->following = false;
+        if (!strncmp(detail.text, "ERROR:", 6))
+            printf("[Client] %s\n", detail.text);
+        else
+            printf("[Client] ERROR: %s\n", detail.text);
+        prompt(c);
+        fflush(stdout);
+        return OK;
+    }
+
+    if (frame->type != LOGIN_OK && frame->type != EVENT && frame->type != NODES_REPLY &&
+        frame->type != SUBMIT_REPLY && frame->type != STATUS_REPLY &&
+        frame->type != CANCEL_REPLY && frame->type != MIGRATE_REPLY &&
+        frame->type != CRONS_REPLY && frame->type != CANCEL_CRON_REPLY)
+        return PROTOCOL_ERROR;
+
+    char *text = NULL;
+    Err err = get_string(&r, &text, MAX_FRAME_BYTES);
+    if (err == OK)
+        err = reader_done(&r);
+    if (err != OK) {
+        free(text);
+        return err;
+    }
+
+    if (frame->type == LOGIN_OK) {
+        c->logged_in = true;
+        printf("[Client] Connected to Scheduler.\nLogged in as %s.\n", text);
+        prompt(c);
+    } else if (frame->type == EVENT) {
+        printf("\n[Event] %s\n", text);
+        prompt(c);
+    } else {
+        printf("[Client] %s\n", text);
+        if (!strncmp(text, "ERROR:", 6))
+            c->following = false;
+        prompt(c);
+    }
+    free(text);
+    fflush(stdout);
+    return OK;
+}
+
+static void command(Client *c, const char *line) {
+    if (!*line || !line[strspn(line, " \t")]) {
+        prompt(c);
+        return;
+    }
+    if (!strcmp(line, "quit") || !strcmp(line, "exit")) {
+        c->quit = true;
+        return;
+    }
+    Command cmd = {0};
+    ErrorDetail why = {0};
+    Err err = parse_command(line, &cmd, &why);
+    if (err != OK) {
+        printf("ERROR: %s\n",
+               why.text[0] ? why.text
+                           : "Expected nodes, submit, status ID, logs ID [-f], cancel ID, "
+                             "migrate ID, crons, cancel-cron ID, or exit.");
+        prompt(c);
+        return;
+    }
+    Err send_err = OK;
+    Message m = {0};
+    switch (cmd.kind) {
+    case CMD_EXIT:
+        c->quit = true;
+        break;
+    case CMD_NODES:
+        m.type = NODES_REQ;
+        send_err = net_enqueue(&c->connection, &m, TX_CONTROL);
+        break;
+    case CMD_SUBMIT:
+        m.type = SUBMIT_REQ;
+        send_err = put_submit(&m.payload, &cmd.submit);
+        if (send_err == OK)
+            send_err = net_enqueue(&c->connection, &m, TX_CONTROL);
+        break;
+    case CMD_STATUS:
+        send_err = send_u64(&c->connection, STATUS_REQ, cmd.id);
+        break;
+    case CMD_LOGS:
+        m.type = LOGS_REQ;
+        send_err = put_u64(&m.payload, cmd.id);
+        if (send_err == OK)
+            send_err = put_u8(&m.payload, cmd.follow ? 1 : 0);
+        if (send_err == OK)
+            send_err = net_enqueue(&c->connection, &m, TX_CONTROL);
+        if (send_err == OK && cmd.follow)
+            c->following = true;
+        break;
+    case CMD_CANCEL:
+        send_err = send_u64(&c->connection, CANCEL_REQ, cmd.id);
+        break;
+    case CMD_MIGRATE:
+        send_err = send_u64(&c->connection, MIGRATE_REQ, cmd.id);
+        break;
+    case CMD_CRONS:
+        m.type = CRONS_REQ;
+        send_err = net_enqueue(&c->connection, &m, TX_CONTROL);
+        break;
+    case CMD_CANCEL_CRON:
+        send_err = send_u64(&c->connection, CANCEL_CRON_REQ, cmd.id);
+        break;
+    }
+    frame_free(&m);
+    command_free(&cmd);
+    if (send_err != OK)
+        connection_close(&c->connection, send_err);
+}
+
 int main(int argc, char **argv) {
-    Client c = {.connection.fd = -1, .discovery_port = DEFAULT_DISCOVERY_PORT};
+    Client c = {
+        .connection.fd = -1, .connection.closed = true, .discovery_port = DEFAULT_DISCOVERY_PORT};
     char initial_user[16384] = "";
     if (!parse_options(&c, argc, argv, initial_user, sizeof(initial_user))) {
         fprintf(stderr,
@@ -118,43 +283,151 @@ int main(int argc, char **argv) {
         initial_user[0] = 0;
     }
 
-    Endpoint address;
-    Err error = find_scheduler(c.discovery_port, c.fallback.port ? &c.fallback : NULL, &address);
-    if (terminated)
-        return 1;
-    if (error == OK || error == OK_ALREADY)
-        error = tcp_connect(address, &c.connection, MAX_FRAME_BYTES);
-    if (error != OK && error != WOULD_BLOCK) {
-        fputs("Unable to connect to scheduler.\n", stderr);
-        return 1;
-    }
-
-    while (!*c.user && !terminated) {
-        if (username_valid(initial_user)) {
-            memcpy(c.user, initial_user, strlen(initial_user) + 1);
+    char input[16384];
+    size_t used = 0;
+    bool overflow = false, eof = false, first = true;
+    int result = 0;
+    while (!terminated && !c.quit) {
+        Endpoint address;
+        Err error = find_scheduler(c.discovery_port, c.fallback.port ? &c.fallback : NULL, &address);
+        if (terminated)
+            break;
+        if (error == OK || error == OK_ALREADY)
+            error = tcp_connect(address, &c.connection, MAX_FRAME_BYTES);
+        if (error != OK && error != WOULD_BLOCK) {
+            if (first) {
+                fputs("Unable to connect to scheduler.\n", stderr);
+                result = 1;
+                break;
+            }
+            poll(NULL, 0, 1000);
+            continue;
+        }
+        first = false;
+        c.logged_in = false;
+        while (!*c.user && !terminated) {
+            if (username_valid(initial_user)) {
+                memcpy(c.user, initial_user, strlen(initial_user) + 1);
+                break;
+            }
+            fputs("Username: ", stdout);
+            fflush(stdout);
+            if (!read_username(initial_user, sizeof(initial_user))) {
+                connection_close(&c.connection, DISCONNECTED);
+                return 1;
+            }
+            if (!username_valid(initial_user))
+                puts("Invalid username: use 1-31 letters, digits, _, - or .");
+        }
+        if (terminated)
+            break;
+        if (send_text(&c.connection, CLIENT_LOGIN, c.user) != OK) {
+            connection_close(&c.connection, IO_ERROR);
+            poll(NULL, 0, 1000);
+            continue;
+        }
+        uint64_t handshake_at = 0;
+        if (monotonic_now(&handshake_at) != OK) {
+            connection_close(&c.connection, IO_ERROR);
+            result = 1;
             break;
         }
-        fputs("Username: ", stdout);
-        fflush(stdout);
-        if (!read_username(initial_user, sizeof(initial_user)))
-            break;
-        if (!username_valid(initial_user))
-            puts("Invalid username: use 1-31 letters, digits, _, - or .");
+        c.last_received = handshake_at;
+        while (!c.connection.closed && !terminated && !c.quit) {
+            if (interrupted) {
+                interrupted = 0;
+                used = 0;
+                overflow = false;
+                if (c.following) {
+                    Message m = {.type = UNFOLLOW_REQ};
+                    Err unfollow_err = net_enqueue(&c.connection, &m, TX_CONTROL);
+                    if (unfollow_err != OK)
+                        connection_close(&c.connection, unfollow_err);
+                    c.following = false;
+                } else {
+                    putchar('\n');
+                    prompt(&c);
+                }
+            }
+            struct pollfd fds[2] = {
+                {.fd = c.connection.fd, .events = (short)connection_events(&c.connection)},
+                {.fd = c.logged_in && !eof ? STDIN_FILENO : -1, .events = POLLIN}};
+            int ready = poll(fds, 2, 100);
+            if (ready < 0 && errno != EINTR) {
+                connection_close(&c.connection, IO_ERROR);
+                break;
+            }
+            if (ready > 0 && fds[0].revents) {
+                Err svc = connection_service(&c.connection, fds[0].revents, client_message, &c);
+                if (svc != OK) {
+                    connection_close(&c.connection, svc);
+                    break;
+                }
+            }
+            if (ready > 0 && (fds[1].revents & POLLNVAL)) {
+                eof = true;
+            } else if (ready > 0 && (fds[1].revents & (POLLIN | POLLHUP))) {
+                char data[4096];
+                ssize_t n = read(STDIN_FILENO, data, sizeof(data));
+                if (!n) {
+                    eof = true;
+                    (void)monotonic_now(&c.last_received);
+                    if (used && !overflow) {
+                        input[used] = 0;
+                        command(&c, input);
+                        used = 0;
+                    }
+                } else if (n < 0 && errno != EINTR) {
+                    eof = true;
+                } else if (n > 0) {
+                    for (ssize_t i = 0; i < n; i++) {
+                        if (data[i] == '\n') {
+                            if (used && input[used - 1] == '\r')
+                                used--;
+                            input[used] = 0;
+                            if (overflow) {
+                                puts("ERROR: Command exceeds 16383 bytes.");
+                                prompt(&c);
+                            } else {
+                                command(&c, input);
+                            }
+                            used = 0;
+                            overflow = false;
+                        } else if (used + 1 < sizeof(input)) {
+                            input[used++] = data[i];
+                        } else {
+                            overflow = true;
+                        }
+                    }
+                }
+            }
+            if (!c.connection.closed && !c.connection.connecting &&
+                c.connection.output.len > c.connection.sent) {
+                Err flush_err = flush_tx(&c.connection);
+                if (flush_err != OK) {
+                    connection_close(&c.connection, flush_err);
+                    break;
+                }
+            }
+            uint64_t now = 0;
+            if (monotonic_now(&now) != OK) {
+                connection_close(&c.connection, IO_ERROR);
+                break;
+            }
+            if (!c.logged_in && now - handshake_at > 10 * NS_PER_SECOND) {
+                connection_close(&c.connection, DISCONNECTED);
+                break;
+            }
+            if (eof && !c.following && c.connection.output.len == c.connection.sent &&
+                now - c.last_received > NS_PER_SECOND)
+                c.quit = true;
+        }
+        connection_close(&c.connection, DISCONNECTED);
+        if (!terminated && !c.quit) {
+            puts("[Client] Scheduler disconnected; rediscovering and logging in again.");
+            c.following = false;
+        }
     }
-
-    error = INVALID_ARGUMENT;
-    if (*c.user && !terminated)
-        error = send_text(&c.connection, CLIENT_LOGIN, c.user);
-    while (error == OK && !terminated && c.connection.output.len) {
-        struct pollfd socket = {.fd = c.connection.fd, .events = POLLOUT};
-        int ready = poll(&socket, 1, 250);
-        if (ready < 0 && errno != EINTR)
-            error = IO_ERROR;
-        if (ready > 0)
-            error = connection_service(&c.connection, socket.revents, NULL, NULL);
-    }
-    if (*c.user && error != OK)
-        fputs("Unable to send scheduler login.\n", stderr);
-    connection_close(&c.connection, error);
-    return error == OK && !terminated ? 0 : 1;
+    connection_close(&c.connection, OK);
+    return result;
 }

@@ -1,4 +1,6 @@
 #include "internal.h"
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -39,4 +41,48 @@ Err scheduler_client_login(void *context, Connection *connection, Frame *frame) 
     }
     free(username);
     return error;
+}
+
+Err reply(Peer *p, uint16_t type, const char *format, ...) {
+    char text[8192];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    Err error = send_text(&p->io, type, text);
+    if (error != OK) {
+        connection_close(&p->io, error);
+    }
+    return error;
+}
+
+Err reply_error(Peer *p, Err code, ErrorStage stage, int saved, const char *format, ...) {
+    char text[256];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    Message m = {.type = MSG_ERROR};
+    Err error = put_status(&m.payload, code, stage, saved, text);
+    if (error == OK) {
+        error = net_enqueue(&p->io, &m, TX_CONTROL);
+    }
+    frame_free(&m);
+    if (error != OK) {
+        connection_close(&p->io, error);
+    }
+    return error;
+}
+
+Err scheduler_client_message(void *context, Connection *connection, Frame *frame) {
+    Peer *peer = context;
+    if (!peer->user[0]) {
+        return scheduler_client_login(context, connection, frame);
+    }
+    uint64_t now = 0;
+    Err error = monotonic_now(&now);
+    if (error != OK) {
+        return error;
+    }
+    return handle_command(peer, frame, now);
 }
