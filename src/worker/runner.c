@@ -168,9 +168,27 @@ setup_failed:
     return IO_ERROR;
 }
 
+// kills the whole process group; migrate gets sigterm and a 2 second grace period
+void run_stop(Worker *w, Run *r, StopReason reason){
+    if(r->reaped) return;
+    if(r->intent != STOP_NONE && reason != STOP_CANCEL) return;
+    r->intent = reason;
+    static const char *const names[] = {"", "", "cancellation", "wall-clock timeout", "cpu timeout",
+                                        "memory limit", "preemption", "migration", "session lost", "shutdown"};
+    log_line(&w->log, "WORKER", w->id, "Job %llu stopping: %s", (unsigned long long)r->run.job_id,
+             reason >= STOP_NONE && reason <= SHUTDOWN ? names[reason] : "stop");
+    if(r->pid > 0){
+        kill(-r->pid, reason == MIGRATE ? SIGTERM : SIGKILL);
+        if(reason == MIGRATE){
+            uint64_t now = 0;
+            monotonic_now(&now);
+            r->kill_at = deadline_after(now, 2 * NS_PER_SECOND);
+        }
+    }
+}
+
 // reaps,enforces deadlines,samples telemetry,streams output and reports finished runs
 void runs_tick(Worker *w, uint64_t now){
-    (void)now; // used by the wall-clock deadline in CP 2.4
     Run *r = w->runs;
     while(r){
         Run *next = r->next;
@@ -179,6 +197,11 @@ void runs_tick(Worker *w, uint64_t now){
             if(got == r->pid){
                 r->reaped = true;
             }else{
+                if(now >= r->deadline && r->intent == STOP_NONE) run_stop(w, r, WALL_TIMEOUT);
+                if(r->intent == MIGRATE && r->kill_at && now >= r->kill_at){
+                    kill(-r->pid, SIGKILL);
+                    r->kill_at = 0;
+                }
                 platform_sample(r->pid, &r->telemetry);
             }
         }
@@ -193,5 +216,17 @@ void runs_tick(Worker *w, uint64_t now){
             run_free(w, r);
         }
         r = next;
+    }
+}
+
+// kills and reaps every job,used when the scheduler connection is lost
+void runs_kill_all(Worker *w){
+    while(w->runs){
+        Run *r = w->runs;
+        if(r->pid > 0 && !r->reaped){
+            kill(-r->pid, SIGKILL);
+            waitpid(r->pid, NULL, 0);
+        }
+        run_free(w, r);
     }
 }

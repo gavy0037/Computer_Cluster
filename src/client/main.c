@@ -387,7 +387,6 @@ int main(int argc, char **argv) {
                     Err unfollow_err = net_enqueue(&c.connection, &m, TX_CONTROL);
                     if (unfollow_err != OK)
                         connection_close(&c.connection, unfollow_err);
-                    c.following = false;
                 } else {
                     putchar('\n');
                     prompt(&c);

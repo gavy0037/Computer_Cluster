@@ -124,7 +124,16 @@ Err child_setup_exec(const RunPreparation *p, int error_fd){
         setup_failure(error_fd, ST_MEMORY_LIMIT);
     }
     apply_limit(error_fd, RLIMIT_AS, memory, memory, ST_MEMORY_LIMIT);
-    apply_limit(error_fd, RLIMIT_NPROC, JOB_PROCESS_LIMIT, JOB_PROCESS_LIMIT, ST_NPROC_LIMIT);
+    // RLIMIT_NPROC counts every process of the real user: without sudo the developer's own
+    // processes share it,so the guard is 64 on top of what the system already runs
+    rlim_t nproc = JOB_PROCESS_LIMIT;
+    if(p->worker_uid != 0){
+        FILE *f = fopen("/proc/loadavg", "r");
+        unsigned long running = 0, total = 0;
+        if(f && fscanf(f, "%*s %*s %*s %lu/%lu", &running, &total) == 2) nproc += total;
+        if(f) fclose(f);
+    }
+    apply_limit(error_fd, RLIMIT_NPROC, nproc, nproc, ST_NPROC_LIMIT);
     int in = open("/dev/null", O_RDONLY | O_CLOEXEC);
     int out = open("output.log", O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
     if(in < 0 || out < 0 || dup2(in, STDIN_FILENO) < 0 || dup2(out, STDOUT_FILENO) < 0 ||

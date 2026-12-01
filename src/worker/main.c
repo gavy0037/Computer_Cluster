@@ -8,11 +8,11 @@
 #include <string.h>
 #include <unistd.h>
 
-static volatile sig_atomic_t terminated;
+static volatile sig_atomic_t drain_requested, terminated;
 
 static void on_signal(int number){
-    (void)number;
-    terminated = 1;
+    if(number == SIGINT) drain_requested = 1; // ctrl+c drains exactly like typing drain
+    else terminated = 1;
 }
 
 static bool parse_number(const char *s, bool positive, uint64_t max, uint64_t *out){
@@ -55,6 +55,22 @@ static bool parse_options(Worker *w, int argc, char **argv){
         }
     }
     return seen == 3;
+}
+
+// cpu load,running count and live telemetry of every running job
+static void send_heartbeat(Worker *w){
+    uint32_t live = 0;
+    for(Run *r = w->runs; r; r = r->next){
+        if(r->pid > 0 && !r->reaped) live++;
+    }
+    Message m = {.type = HEARTBEAT};
+    Err e = put_u32(&m.payload, platform_cpu_load(w->capacity.cores));
+    if(e == OK) e = put_u32(&m.payload, live);
+    for(Run *r = w->runs; e == OK && r; r = r->next){
+        if(r->pid > 0 && !r->reaped) e = put_telemetry(&m.payload, &r->telemetry);
+    }
+    if(e == OK) net_enqueue(&w->io, &m, TX_CONTROL);
+    frame_free(&m);
 }
 
 // blob frames: executables go to the cache
@@ -123,6 +139,14 @@ static Err on_frame(void *context, Connection *c, Frame *f){
         job_spec_free(&spec);
         return OK;
     }
+    case STOP: {
+        RunKey key = get_run(&r);
+        StopReason why = (StopReason)get_u16(&r);
+        if(reader_done(&r) != OK || why < STOP_CANCEL || why > SHUTDOWN) return PROTOCOL_ERROR;
+        Run *run = run_find(w, key);
+        if(run) run_stop(w, run, why);
+        return OK;
+    }
     case BLOB_BEGIN:
     case BLOB_CHUNK:
     case BLOB_END:
@@ -135,6 +159,29 @@ static Err on_frame(void *context, Connection *c, Frame *f){
     }
     default:
         return PROTOCOL_ERROR;
+    }
+}
+
+// reads "drain" lines from stdin,eof disables stdin polling
+static void stdin_commands(bool *enabled){
+    static char line[256];
+    static size_t used;
+    char input[256];
+    ssize_t n = read(STDIN_FILENO, input, sizeof input);
+    if(n <= 0){
+        if(!n || errno != EINTR) *enabled = false;
+        return;
+    }
+    for(ssize_t i = 0; i < n; i++){
+        if(input[i] == '\n'){
+            if(used && line[used - 1] == '\r') used--;
+            line[used] = 0;
+            if(!strcmp(line, "drain")) drain_requested = 1;
+            else if(used) fprintf(stderr, "Local command must be: drain\n");
+            used = 0;
+        }else if(used + 1 < sizeof line){
+            line[used++] = input[i];
+        }
     }
 }
 
@@ -186,12 +233,14 @@ int main(int argc, char **argv){
         return 1;
     }
     log_line(&w.log, "WORKER", 0, "Cache: %s (limit %lluMB)", w.cache.directory, (unsigned long long)limit_mb);
+    bool stdin_on = true;
     int status = 0;
     while(!terminated){
         log_line(&w.log, "WORKER", 0, "Looking for scheduler via UDP discovery (port %u)...", w.discovery_port);
         log_pump(&w.log);
         Endpoint at;
         e = find_scheduler(w.discovery_port, w.has_fallback ? &w.fallback : NULL, &at);
+        if(terminated) break;
         if(e == OK_ALREADY) log_line(&w.log, "WORKER", 0, "No discovery reply, using fallback %s:%u.", at.ip, at.port);
         else if(e == OK) log_line(&w.log, "WORKER", 0, "Scheduler found at %s:%u.", at.ip, at.port);
         else{
@@ -207,26 +256,60 @@ int main(int argc, char **argv){
         }
         w.id = 0;
         w.cache.worker_id = 0;
+        w.drain_sent = false;
         Message m = {.type = WORKER_REGISTER};
         if(put_resource(&m.payload, w.capacity) == OK) net_enqueue(&w.io, &m, TX_CONTROL);
         frame_free(&m);
         uint64_t now = 0;
-        while(!w.io.closed && !terminated){
-            struct pollfd fds[2] = {
+        monotonic_now(&now);
+        w.next_heartbeat = deadline_after(now, 2 * NS_PER_SECOND);
+        bool leave = false;
+        while(!w.io.closed && !terminated && !leave){
+            struct pollfd fds[3] = {
                 {.fd = w.io.fd, .events = (short)connection_events(&w.io)},
+                {.fd = stdin_on ? STDIN_FILENO : -1, .events = POLLIN},
                 {.fd = w.log.pending.len ? STDOUT_FILENO : -1, .events = POLLOUT},
             };
-            if(poll(fds, 2, 100) < 0 && errno != EINTR) break;
+            if(poll(fds, 3, 100) < 0 && errno != EINTR) break;
             if(fds[0].revents && connection_service(&w.io, fds[0].revents, on_frame, &w) != OK) break;
+            if(fds[1].revents & POLLNVAL) stdin_on = false;
+            else if(fds[1].revents) stdin_commands(&stdin_on);
             monotonic_now(&now);
-            if(w.id) runs_tick(&w, now);
+            if(w.id && drain_requested && !w.draining){
+                w.draining = true;
+                log_line(&w.log, "WORKER", w.id, "ALIVE -> DRAINING. Draining initiated locally.");
+                Message d = {.type = DRAIN_BEGIN};
+                net_enqueue(&w.io, &d, TX_CONTROL);
+            }
+            if(w.id){
+                runs_tick(&w, now);
+                if(now >= w.next_heartbeat){
+                    send_heartbeat(&w);
+                    w.next_heartbeat = deadline_after(now, 2 * NS_PER_SECOND);
+                }
+                if(w.draining && !w.runs && !w.drain_sent){
+                    Message d = {.type = DRAIN_DONE};
+                    if(net_enqueue(&w.io, &d, TX_CONTROL) == OK) w.drain_sent = true;
+                }
+                if(w.drain_sent && !(w.io.output.len - w.io.sent)) leave = true;
+            }
             if(!w.io.closed && flush_tx(&w.io) != OK) break;
             log_pump(&w.log);
         }
         connection_close(&w.io, DISCONNECTED);
-        log_line(&w.log, "WORKER", w.id, "Scheduler connection lost.");
-        break; // CP 2.1 replaces this with kill-all and re-registration
+        if(leave){
+            log_line(&w.log, "WORKER", w.id, "Drain complete (0 active jobs). Exiting gracefully.");
+            break;
+        }
+        if(terminated) break;
+        log_line(&w.log, "WORKER", w.id, "Scheduler connection lost; killing active jobs, then rediscovering and registering with a new ID.");
+        runs_kill_all(&w);
+        if(w.draining){
+            log_line(&w.log, "WORKER", w.id, "Drain complete (0 active jobs). Exiting gracefully.");
+            break;
+        }
     }
+    runs_kill_all(&w);
     cache_close(&w.cache);
     while(log_close(&w.log) == WOULD_BLOCK) poll(NULL, 0, 10);
     return status;
