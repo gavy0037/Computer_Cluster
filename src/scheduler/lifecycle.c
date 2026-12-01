@@ -37,6 +37,9 @@ void job_transition(Scheduler *s, Job *j, JobState state, const char *reason, ui
     log_line(&s->log, "SCHEDULER", 0, "Job %llu %s -> %s (user %s; %s)",
              (unsigned long long)j->id, job_state_name(previous), job_state_name(state), j->owner, j->last_reason);
     scheduler_event(s, j, previous, j->last_reason);
+    if(job_terminal(state)){
+        resolve_dependencies(s, now);
+    }
     schedule_request(s);
 }
 

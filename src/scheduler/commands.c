@@ -37,7 +37,18 @@ static Err submit(Peer *p, const SubmitRequest *request, uint64_t now) {
     if (error != OK) {
         return reply_error(p, error, ST_NONE, 0, "%s", why.text);
     }
-    return reply(p, SUBMIT_REPLY, "Job submitted. Job ID assigned: %llu", (unsigned long long)id);
+    Job *j = job_find(p->scheduler, id);
+    if (j->state != WAITING) {
+        return reply(p, SUBMIT_REPLY, "Job submitted. Job ID assigned: %llu", (unsigned long long)id);
+    }
+    // waiting ones also tell which jobs they are waiting on
+    Buffer b = {0};
+    add(&b, "Job submitted (WAITING on Job ");
+    for (size_t i = 0; i < j->spec.dependency_ids.len; i++) {
+        add(&b, "%s%llu", i ? ", " : "", (unsigned long long)j->spec.dependency_ids.data[i]);
+    }
+    add(&b, "). Job ID assigned: %llu", (unsigned long long)id);
+    return send_buffer(p, SUBMIT_REPLY, &b);
 }
 
 // "nodes": a table of all the workers with free/total cores, ram and gpus. dead workers and ones that left after draining are hidden

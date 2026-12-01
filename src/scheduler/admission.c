@@ -38,6 +38,32 @@ static Err refuse(ErrorDetail *why, Err code, const char *text, unsigned long lo
     return code;
 }
 
+// turns -depends-on into plain job ids,a g<id> becomes everyone in that group right now (later joiners dont count),unknown job or group = refused
+static Err expand_dependencies(Scheduler *s, const SubmitRequest *r, IdVector *out, ErrorDetail *why){
+    for(size_t i = 0; i < r->dependency_count; i++){
+        DependencyRef d = r->dependencies[i];
+        if(d.kind == DEP_JOB){
+            if(!job_find(s, d.id)){
+                return refuse(why, NOT_FOUND, "Unknown dependency Job %llu.", d.id);
+            }
+            if(ids_push(out, d.id) != OK){
+                return IO_ERROR;
+            }
+            continue;
+        }
+        size_t before = out->len;
+        for(size_t k = 0; k < s->job_count; k++){
+            if(s->jobs[k]->spec.group_id == d.id && ids_push(out, s->jobs[k]->id) != OK){
+                return IO_ERROR;
+            }
+        }
+        if(out->len == before){
+            return refuse(why, NOT_FOUND, "Unknown dependency group g%llu.", d.id);
+        }
+    }
+    return OK;
+}
+
 // accepts one job,out gets its id while the file helper prepares its executable,why gets the reason it was refused
 Err admission_begin(Scheduler *s, const char *owner, const SubmitRequest *request, uint64_t now, ErrorDetail *why, JobId *out){
     if(s->stopping){
@@ -76,7 +102,13 @@ Err admission_begin(Scheduler *s, const char *owner, const SubmitRequest *reques
     j->spec.base_priority = request->priority;
     j->spec.preemptible = request->preemptible;
     j->spec.group_id = request->group_id;
-    j->state = QUEUED;
+    e = expand_dependencies(s, request, &j->spec.dependency_ids, why);
+    if(e != OK){
+        job_spec_free(&j->spec);
+        free(j);
+        return e;
+    }
+    j->state = j->spec.dependency_ids.len ? WAITING : QUEUED;
     j->queued_since = now;
     j->pending = true;
     snprintf(j->owner, sizeof j->owner, "%s", owner);
@@ -95,8 +127,9 @@ Err admission_begin(Scheduler *s, const char *owner, const SubmitRequest *reques
     s->next_job = j->id;
     s->pending_count++;
     *out = j->id;
-    log_line(&s->log, "SCHEDULER", 0, "Job %llu SUBMITTED by %s",
-             (unsigned long long)j->id, j->owner);
+    log_line(&s->log, "SCHEDULER", 0, "Job %llu SUBMITTED by %s -> %s",
+             (unsigned long long)j->id, j->owner, job_state_name(j->state));
+    resolve_dependencies(s, now);
     return OK;
 }
 
@@ -120,4 +153,32 @@ void admission_complete(Scheduler *s, ArtifactResult *result, uint64_t now){
     }
     artifact_result_free(result);
     schedule_request(s);
+}
+
+// WAITING -> QUEUED once every dependency completed,CANCELLED as soon as one of them failed or got cancelled
+void resolve_dependencies(Scheduler *s, uint64_t now){
+    for(size_t i = 0; i < s->job_count; i++){
+        Job *j = s->jobs[i];
+        if(j->state != WAITING){
+            continue;
+        }
+        bool done = true;
+        JobId failed = 0;
+        for(size_t k = 0; k < j->spec.dependency_ids.len && !failed; k++){
+            Job *d = job_find(s, j->spec.dependency_ids.data[k]);
+            if(d->state != COMPLETED){
+                done = false;
+            }
+            if(job_terminal(d->state) && d->state != COMPLETED){
+                failed = d->id;
+            }
+        }
+        if(failed){
+            char why[96];
+            snprintf(why, sizeof why, "dependency Job %llu failed or was cancelled", (unsigned long long)failed);
+            job_transition(s, j, CANCELLED, why, now);
+        }else if(done){
+            job_transition(s, j, QUEUED, "dependency satisfied", now);
+        }
+    }
 }

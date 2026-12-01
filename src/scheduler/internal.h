@@ -118,6 +118,7 @@ void release_run(Scheduler *s, Job *j);
 
 void admission_release(Scheduler *s, Job *j);
 Err admission_return(Scheduler *s, Job *j, const char *why, uint64_t now);
+void resolve_dependencies(Scheduler *s, uint64_t now); // WAITING jobs become QUEUED or CANCELLED depending on their dependencies
 Err validate_submit(const SubmitRequest *request, ErrorDetail *why);
 Err admission_begin(Scheduler *s, const char *owner, const SubmitRequest *request, uint64_t now, ErrorDetail *why, JobId *out);
 // consumes the result,including cancellation and preparation failures
