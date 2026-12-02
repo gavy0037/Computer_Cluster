@@ -35,6 +35,23 @@ size_t runs_count(const Worker *w){
     return n;
 }
 
+// writes the whole buffer to a new file
+static Err write_file(const char *path, const Buffer *b){
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if(fd < 0) return IO_ERROR;
+    size_t done = 0;
+    while(done < b->len){
+        ssize_t n = write(fd, b->data + done, b->len - done);
+        if(n < 0 && errno == EINTR) continue;
+        if(n <= 0){
+            close(fd);
+            return IO_ERROR;
+        }
+        done += (size_t)n;
+    }
+    return close(fd) < 0 ? IO_ERROR : OK;
+}
+
 // sends the final result frame for a run
 static void send_result(Worker *w, Run *r){
     RunResult x = {.run = r->run, .intent = r->intent, .final_usage = r->telemetry};
@@ -122,6 +139,14 @@ Err run_start(Worker *w, RunKey key, JobSpec *spec){
     close(fd);
     snprintf(path, sizeof path, "%s/checkpoint", r->directory);
     if(mkdir(path, 0700) < 0) goto setup_failed;
+    if(w->restore_ready && run_equal(w->restore_run, key)){
+        snprintf(path, sizeof path, "%s/checkpoint/state", r->directory);
+        if(write_file(path, &w->restore) != OK) goto setup_failed;
+        log_line(&w->log, "WORKER", w->id, "Job %llu: restored checkpoint (%zu bytes)",
+                 (unsigned long long)key.job_id, w->restore.len);
+    }
+    buffer_free(&w->restore);
+    w->restore_ready = false;
     if(output_open(&r->output, r->directory) != OK) goto setup_failed;
     r->setup.stage = ST_FORK;
     if(pipe(pipefd) < 0 || fcntl(pipefd[0], F_SETFD, FD_CLOEXEC) < 0) goto setup_failed;

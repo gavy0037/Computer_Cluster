@@ -85,7 +85,7 @@ static void send_heartbeat(Worker *w){
     frame_free(&m);
 }
 
-// blob frames: executables go to the cache
+// blob frames: executables go to the cache,checkpoints are kept until their assignment
 static Err on_blob(Worker *w, Frame *f, Reader *r){
     BlobEvent ev = {.type = f->type, .stream = get_u64(r)};
     if(f->type == BLOB_BEGIN){
@@ -94,6 +94,14 @@ static Err on_blob(Worker *w, Frame *f, Reader *r){
         Err e = get_artifact(r, &ev.ref);
         if(e == OK) e = reader_done(r);
         if(e != OK) return e;
+        if(ev.kind == BLOB_CHECKPOINT){
+            if(!ev.stream || ev.ref.size > CHECKPOINT_LIMIT) return PROTOCOL_ERROR;
+            buffer_free(&w->restore);
+            w->restore_stream = ev.stream;
+            w->restore_run = ev.run;
+            w->restore_ready = false;
+            return OK;
+        }
         return cache_receive(&w->cache, &ev) == OK ? OK : PROTOCOL_ERROR;
     }
     Buffer bytes = {0};
@@ -110,11 +118,22 @@ static Err on_blob(Worker *w, Frame *f, Reader *r){
         get_raw(r, ev.ref.digest.bytes, DIGEST_BYTES);
         if(reader_done(r) != OK) return PROTOCOL_ERROR;
     }
-    if(cache_receive(&w->cache, &ev) != OK){
-        log_line(&w->log, "WORKER", w->id, "Executable transfer rejected (hash mismatch or cache I/O error)");
+    Err e = OK;
+    if(ev.stream && ev.stream == w->restore_stream){
+        if(f->type == BLOB_CHUNK){
+            if(ev.offset != w->restore.len || w->restore.len + ev.length > CHECKPOINT_LIMIT) e = PROTOCOL_ERROR;
+            else e = buffer_append(&w->restore, ev.bytes, ev.length);
+        }else{
+            w->restore_ready = ev.total == w->restore.len;
+            w->restore_stream = 0;
+        }
+    }else{
+        e = cache_receive(&w->cache, &ev);
+        if(e != OK) log_line(&w->log, "WORKER", w->id, "Executable transfer rejected (hash mismatch or cache I/O error)");
+        e = OK; // the job then reports a cache miss instead of dropping the session
     }
     buffer_free(&bytes);
-    return OK; // the job then reports a cache miss instead of dropping the session
+    return e;
 }
 
 static Err on_frame(void *context, Connection *c, Frame *f){
