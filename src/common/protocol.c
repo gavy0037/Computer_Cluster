@@ -447,7 +447,7 @@ RunResult get_result(Reader *r){
     x.setup_stage = get_u16(r);
     x.os_errno = (int32_t)get_u32(r);
     x.final_usage = get_telemetry(r);
-    if (x.intent < STOP_NONE || x.intent > SHUTDOWN || x.exit_kind < EXIT_NORMAL || x.exit_kind > EXIT_SETUP ||
+    if (x.intent < STOP_NONE || x.intent > RESOURCE_LIMIT || x.exit_kind < EXIT_NORMAL || x.exit_kind > EXIT_SETUP ||
         !run_equal(x.run, x.final_usage.run)) {
         r->error = PROTOCOL_ERROR;
     }

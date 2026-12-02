@@ -174,7 +174,7 @@ static Err on_frame(void *context, Connection *c, Frame *f){
     case STOP: {
         RunKey key = get_run(&r);
         StopReason why = (StopReason)get_u16(&r);
-        if(reader_done(&r) != OK || why < STOP_CANCEL || why > SHUTDOWN) return PROTOCOL_ERROR;
+        if(reader_done(&r) != OK || why < STOP_CANCEL || why > RESOURCE_LIMIT) return PROTOCOL_ERROR;
         Run *run = run_find(w, key);
         if(run) run_stop(w, run, why);
         return OK;
@@ -281,6 +281,7 @@ int main(int argc, char **argv){
             status = 1;
             break;
         }
+        log_line(&w.log, "WORKER", 0, "Connecting to scheduler at %s:%u...", at.ip, at.port);
         e = tcp_connect(at, &w.io, 4u << 20);
         if(e != OK && e != WOULD_BLOCK){
             log_line(&w.log, "WORKER", 0, "ERROR: Cannot connect to %s:%u.", at.ip, at.port);

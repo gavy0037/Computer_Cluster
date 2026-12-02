@@ -199,9 +199,10 @@ void run_stop(Worker *w, Run *r, StopReason reason){
     if(r->intent != STOP_NONE && reason != STOP_CANCEL) return;
     r->intent = reason;
     static const char *const names[] = {"", "", "cancellation", "wall-clock timeout", "cpu timeout",
-                                        "memory limit", "preemption", "migration", "session lost", "shutdown"};
+                                        "memory limit", "preemption", "migration", "session lost", "shutdown",
+                                        "resource limit"};
     log_line(&w->log, "WORKER", w->id, "Job %llu stopping: %s", (unsigned long long)r->run.job_id,
-             reason >= STOP_NONE && reason <= SHUTDOWN ? names[reason] : "stop");
+             reason >= STOP_NONE && reason <= RESOURCE_LIMIT ? names[reason] : "stop");
     if(r->pid > 0){
         kill(-r->pid, reason == MIGRATE ? SIGTERM : SIGKILL);
         if(reason == MIGRATE){
@@ -266,6 +267,10 @@ void runs_tick(Worker *w, uint64_t now){
             pid_t got = wait4(r->pid, &r->status, WNOHANG, &r->usage);
             if(got == r->pid){
                 r->reaped = true;
+                // the bomb exited after fork() failed, its children are still in the group
+                if(r->intent == STOP_NONE && WIFEXITED(r->status) && WEXITSTATUS(r->status) != 0 &&
+                   platform_group_size(r->pid) >= JOB_PROCESS_LIMIT - 1) r->intent = RESOURCE_LIMIT;
+                kill(-r->pid, SIGKILL); // nothing the job forked may outlive it
             }else{
                 if(now >= r->deadline && r->intent == STOP_NONE) run_stop(w, r, WALL_TIMEOUT);
                 if(r->intent == MIGRATE && r->kill_at && now >= r->kill_at){
@@ -277,6 +282,10 @@ void runs_tick(Worker *w, uint64_t now){
                    r->telemetry.rss_bytes > r->spec.resources.ram_bytes){
                     // RLIMIT_AS only makes malloc fail, so also stop when resident memory exceeds -ram
                     run_stop(w, r, MEMORY_LIMIT);
+                }
+                // a fork bomb: too many processes in the job's group
+                if(r->intent == STOP_NONE && platform_group_size(r->pid) >= JOB_PROCESS_LIMIT){
+                    run_stop(w, r, RESOURCE_LIMIT);
                 }
                 if(checkpoint_due) send_checkpoint(w, r, false);
             }

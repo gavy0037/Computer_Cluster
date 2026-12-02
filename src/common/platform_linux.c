@@ -1,4 +1,5 @@
 #include "platform.h"
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -119,6 +120,30 @@ Err platform_normalize_usage(const struct rusage *r, Telemetry *out)
     out->faults = (uint64_t)r->ru_minflt + (uint64_t)r->ru_majflt;
     out->valid_mask |= VALID_PEAK | VALID_CPU | VALID_FAULTS;
     return OK;
+}
+
+// counts the live processes whose process group is group (a job and everything it forked)
+uint32_t platform_group_size(pid_t group){
+    DIR *d = opendir("/proc");
+    if(!d) return 0;
+    uint32_t n = 0;
+    struct dirent *e;
+    while((e = readdir(d))){
+        if(e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        char path[300], buf[512];
+        snprintf(path, sizeof path, "/proc/%s/stat", e->d_name);
+        FILE *f = fopen(path, "r");
+        if(!f) continue;
+        size_t len = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[len] = 0;
+        char *p = strrchr(buf, ')'); // the name can contain spaces, fields start after the last ')'
+        char state;
+        int ppid, pgrp;
+        if(p && sscanf(p + 1, " %c %d %d", &state, &ppid, &pgrp) == 3 && pgrp == group && state != 'Z') n++;
+    }
+    closedir(d);
+    return n;
 }
 
 

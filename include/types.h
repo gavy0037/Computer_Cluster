@@ -106,7 +106,8 @@ typedef enum {
     PREEMPT,       // Stopped and requeued to make room for higher-priority work
     MIGRATE,       // Stopped to move execution to another worker
     SESSION_LOST,  // Stopped because the scheduler-worker session disconnected
-    SHUTDOWN       // Stopped because the worker or cluster is shutting down
+    SHUTDOWN,      // Stopped because the worker or cluster is shutting down
+    RESOURCE_LIMIT // Too many processes in the job (fork bomb)
 } StopReason;
 
 typedef enum { 

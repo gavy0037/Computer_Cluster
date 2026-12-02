@@ -10,4 +10,5 @@ Err platform_hardware(HardwareInfo *out);
 Err platform_sample(pid_t pid, Telemetry *out);
 Err platform_normalize_usage(const struct rusage *raw, Telemetry *out);
 uint32_t platform_cpu_load(uint32_t real_cores);
+uint32_t platform_group_size(pid_t group);
 #endif

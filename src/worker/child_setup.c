@@ -118,8 +118,10 @@ Err child_setup_exec(const RunPreparation *p, int error_fd){
         }
     }
     apply_limit(error_fd, RLIMIT_CPU, p->spec.time_seconds, (rlim_t)p->spec.time_seconds + 1, ST_CPU_LIMIT);
-    rlim_t memory = (rlim_t)p->spec.resources.ram_bytes;
-    if((uint64_t)memory != p->spec.resources.ram_bytes){
+    // RLIMIT_AS only makes malloc fail,so give it headroom and let the rss check in runs_tick stop the job at -ram
+    rlim_t memory = (rlim_t)(p->spec.resources.ram_bytes + MEMORY_HEADROOM);
+    if(p->spec.resources.ram_bytes > UINT64_MAX - MEMORY_HEADROOM ||
+       (uint64_t)memory != p->spec.resources.ram_bytes + MEMORY_HEADROOM){
         errno = EOVERFLOW;
         setup_failure(error_fd, ST_MEMORY_LIMIT);
     }

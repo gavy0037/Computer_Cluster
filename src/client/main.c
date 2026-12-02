@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <errno.h>
 
 enum { DEFAULT_DISCOVERY_PORT = 9999 };
@@ -30,6 +31,17 @@ static inline void prompt(Client *c) {
         fputs("client> ", stdout);
         fflush(stdout);
     }
+}
+
+// waits for a non-blocking connect to finish, so we know the scheduler is really there
+static Err wait_connected(int fd) {
+    struct pollfd p = {.fd = fd, .events = POLLOUT};
+    int error = 0;
+    socklen_t len = sizeof error;
+    if (poll(&p, 1, 3000) != 1 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0 || error) {
+        return DISCONNECTED;
+    }
+    return OK;
 }
 
 static bool parse_port(const char *text, uint16_t *port) {
@@ -209,15 +221,26 @@ static Err client_message(void *context, Connection *connection, Frame *frame) {
 
     if (frame->type == LOGIN_OK) {
         c->logged_in = true;
-        printf("[Client] Connected to Scheduler.\nLogged in as %s.\n", text);
+        printf("Logged in as %s.\n", text);
         prompt(c);
     } else if (frame->type == EVENT) {
         printf("%s[Event] %s\n", c->interactive && !c->following ? "\n" : "", text); // blank line only on a terminal
         prompt(c);
     } else {
-        printf(strchr(text, '\n') ? "%s\n" : "[Client] %s\n", text); // tables go untagged, 1 liners get the tag
         if (!strncmp(text, "ERROR:", 6))
             c->following = false;
+        bool tag_all = frame->type == SUBMIT_REPLY || frame->type == CANCEL_REPLY ||
+                       frame->type == MIGRATE_REPLY || frame->type == CANCEL_CRON_REPLY;
+        if (tag_all || !strchr(text, '\n')) {
+            if (!*text) {
+                puts("[Client] ");
+            } else {
+                for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n"))
+                    printf("[Client] %s\n", line);
+            }
+        } else {
+            printf("%s\n", text); // tables go untagged
+        }
         if (c->waiting)
             c->waiting--;
         prompt(c);
@@ -337,7 +360,10 @@ int main(int argc, char **argv) {
             result = 1;
             break;
         }
+        if (error == WOULD_BLOCK)
+            error = wait_connected(c.connection.fd);
         if (error != OK && error != WOULD_BLOCK) {
+            connection_close(&c.connection, error);
             if (first) {
                 fputs("Unable to connect to scheduler.\n", stderr);
                 result = 1;
@@ -347,6 +373,8 @@ int main(int argc, char **argv) {
             continue;
         }
         first = false;
+        puts("[Client] Connected to Scheduler.");
+        fflush(stdout);
         c.logged_in = false;
         c.waiting = 0;
         while (!*c.user && !terminated) {
