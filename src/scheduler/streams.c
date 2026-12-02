@@ -75,8 +75,8 @@ Err logs_send(Scheduler *s, Peer *p, JobId id, bool follow){
         return OK;
     }
     char footer[128];
-    snprintf(footer, sizeof footer, "-- Job %llu %s (%s) --\n", (unsigned long long)id,
-             follow ? "finished" : "retained output", job_state_name(j->state));
+    if(follow) snprintf(footer, sizeof footer, "-- Job %llu finished --\n", (unsigned long long)id);
+    else snprintf(footer, sizeof footer, "-- Job %llu retained output (%s) --\n", (unsigned long long)id, job_state_name(j->state));
     return end_follow(p, id, footer);
 }
 
@@ -89,8 +89,7 @@ Err logs_unfollow(Peer *p){
 // ends followers only on terminal states,retries keep following the same job
 void logs_end_followers(Scheduler *s, Job *j){
     char footer[128];
-    snprintf(footer, sizeof footer, "-- Job %llu finished (%s) --\n",
-             (unsigned long long)j->id, job_state_name(j->state));
+    snprintf(footer, sizeof footer, "-- Job %llu finished --\n", (unsigned long long)j->id);
     for(Peer *p = s->clients; p; p = p->next){
         if(p->following == j->id) end_follow(p, j->id, footer);
     }

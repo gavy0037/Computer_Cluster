@@ -127,8 +127,8 @@ Err admission_begin(Scheduler *s, const char *owner, const SubmitRequest *reques
     s->next_job = j->id;
     s->pending_count++;
     *out = j->id;
-    log_line(&s->log, "SCHEDULER", 0, "Job %llu SUBMITTED by %s -> %s",
-             (unsigned long long)j->id, j->owner, job_state_name(j->state));
+    log_line(&s->log, "SCHEDULER", 0, "Job %llu SUBMITTED by %s", (unsigned long long)j->id, j->owner);
+    if(j->state == WAITING) log_line(&s->log, "SCHEDULER", 0, "Job %llu WAITING on %zu dependencies", (unsigned long long)j->id, j->spec.dependency_ids.len);
     resolve_dependencies(s, now);
     return OK;
 }

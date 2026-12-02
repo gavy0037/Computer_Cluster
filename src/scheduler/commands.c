@@ -99,7 +99,7 @@ static Err submit(Peer *p, const SubmitRequest *request, uint64_t now) {
     }
     Job *j = job_find(s, id);
     if (j->state != WAITING) {
-        return reply(p, SUBMIT_REPLY, "Job submitted. Job ID assigned: %llu", (unsigned long long)id);
+        return reply(p, SUBMIT_REPLY, "Job submitted.\nJob ID assigned: %llu", (unsigned long long)id);
     }
     // waiting ones also tell which jobs they are waiting on
     Buffer b = {0};
@@ -107,7 +107,7 @@ static Err submit(Peer *p, const SubmitRequest *request, uint64_t now) {
     for (size_t i = 0; i < j->spec.dependency_ids.len; i++) {
         add(&b, "%s%llu", i ? ", " : "", (unsigned long long)j->spec.dependency_ids.data[i]);
     }
-    add(&b, "). Job ID assigned: %llu", (unsigned long long)id);
+    add(&b, ").\nJob ID assigned: %llu", (unsigned long long)id);
     return send_buffer(p, SUBMIT_REPLY, &b);
 }
 
@@ -203,7 +203,7 @@ static Err migrate(Peer *p, Job *j) {
     log_line(&p->scheduler->log, "SCHEDULER", 0, "Client '%s' requested migration of Job %llu off Worker %llu", p->user,
              (unsigned long long)j->id, (unsigned long long)j->worker->id);
     send_stop(j, MIGRATE);
-    return reply(p, MIGRATE_REPLY, "Migrating Job %llu off Worker %llu. It will resume from checkpoint #%llu (or its final checkpoint).",
+    return reply(p, MIGRATE_REPLY, "Migrating Job %llu off Worker %llu. It will resume from checkpoint #%llu.",
                  (unsigned long long)j->id, (unsigned long long)j->worker->id, (unsigned long long)j->checkpoint_seq);
 }
 
@@ -265,6 +265,8 @@ static Err cancel(Peer *p, Job *j, uint64_t now) {
     Err error = reply(p, CANCEL_REPLY, "Cancellation requested for Job %llu by %s.", (unsigned long long)j->id, p->user);
     // reservation = a worker has it already (or its on its way), so the worker has to kill it
     if (j->reservation) {
+        log_line(&p->scheduler->log, "SCHEDULER", 0, "Job %llu %s -> CANCELLED (kill sent, requested by %s)",
+                 (unsigned long long)j->id, job_state_name(j->state), p->user);
         send_stop(j, STOP_CANCEL);
     } else {
         job_transition(p->scheduler, j, CANCELLED, j->diagnosis, now);

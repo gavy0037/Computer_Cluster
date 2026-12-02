@@ -21,8 +21,7 @@ static void worker_transition(Scheduler *s, WorkerRecord *w, WorkerState state, 
     if(w->health == state){
         return;
     }
-    log_line(&s->log, "SCHEDULER", 0, "Worker %llu %s -> %s (%s)", (unsigned long long)w->id,
-             worker_state_name(w->health), worker_state_name(state), reason);
+    log_line(&s->log, "SCHEDULER", 0, "Worker %llu -> %s (%s)", (unsigned long long)w->id, worker_state_name(state), reason);
     w->health = state;
     if(state != SUSPECTED && state != DEAD){
         return;
@@ -36,8 +35,9 @@ static void worker_transition(Scheduler *s, WorkerRecord *w, WorkerState state, 
             Job *j = s->jobs[i];
             if(j->reservation && j->worker == w && !strcmp(j->owner, p->user)){
                 char text[160];
-                snprintf(text, sizeof text, "WARNING: Worker %llu %s (%s).", (unsigned long long)w->id,
-                         worker_state_name(state), reason);
+                if(state == DEAD) snprintf(text, sizeof text, "WARNING: Worker %llu DEAD.", (unsigned long long)w->id);
+                else snprintf(text, sizeof text, "WARNING: Worker %llu %s (%s).", (unsigned long long)w->id,
+                              worker_state_name(state), reason);
                 send_text(&p->io, EVENT, text);
                 break; // 1 warning is enough for this client
             }
