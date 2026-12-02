@@ -187,8 +187,53 @@ void run_stop(Worker *w, Run *r, StopReason reason){
     }
 }
 
+// uploads a changed checkpoint file as a checkpoint blob stream
+static void send_checkpoint(Worker *w, Run *r, bool force){
+    bool changed = false;
+    char dir[MAX_PATH_BYTES + 16];
+    snprintf(dir, sizeof dir, "%s/checkpoint", r->directory);
+    if(checkpoint_read(&r->checkpoint, dir, force, &changed) != OK || !changed) return;
+    Sha256 h;
+    sha256_init(&h);
+    if(r->checkpoint.bytes.len) sha256_update(&h, r->checkpoint.bytes.data, r->checkpoint.bytes.len);
+    ArtifactRef ref = {.digest = sha256_finish(&h), .size = r->checkpoint.bytes.len};
+    strcpy(ref.safe_basename, "state");
+    StreamId stream = ++w->next_stream;
+    Message m = {.type = BLOB_BEGIN};
+    Err e = put_u64(&m.payload, stream);
+    if(e == OK) e = put_u16(&m.payload, BLOB_CHECKPOINT);
+    if(e == OK) e = put_run(&m.payload, r->run);
+    if(e == OK) e = put_artifact(&m.payload, &ref);
+    if(e == OK) e = net_enqueue(&w->io, &m, TX_DATA);
+    frame_free(&m);
+    for(size_t off = 0; e == OK && off < ref.size; off += TRANSFER_CHUNK_BYTES){
+        size_t n = ref.size - off < TRANSFER_CHUNK_BYTES ? ref.size - off : TRANSFER_CHUNK_BYTES;
+        m = (Message){.type = BLOB_CHUNK};
+        e = put_u64(&m.payload, stream);
+        if(e == OK) e = put_u64(&m.payload, off);
+        if(e == OK) e = put_bytes(&m.payload, r->checkpoint.bytes.data + off, n);
+        if(e == OK) e = net_enqueue(&w->io, &m, TX_DATA);
+        frame_free(&m);
+    }
+    m = (Message){.type = BLOB_END};
+    if(e == OK) e = put_u64(&m.payload, stream);
+    if(e == OK) e = put_u64(&m.payload, ref.size);
+    if(e == OK) e = put_raw(&m.payload, ref.digest.bytes, DIGEST_BYTES);
+    if(e == OK) e = net_enqueue(&w->io, &m, TX_DATA);
+    frame_free(&m);
+    if(e == OK){
+        log_line(&w->log, "WORKER", w->id, "Job %llu checkpoint sent (%llu bytes)",
+                 (unsigned long long)r->run.job_id, (unsigned long long)ref.size);
+    }else{
+        r->checkpoint.seen = false; // retry on the next tick
+    }
+}
+
 // reaps,enforces deadlines,samples telemetry,streams output and reports finished runs
 void runs_tick(Worker *w, uint64_t now){
+    static uint64_t next_checkpoint;
+    bool checkpoint_due = now >= next_checkpoint;
+    if(checkpoint_due) next_checkpoint = deadline_after(now, 500 * NS_PER_MS);
     Run *r = w->runs;
     while(r){
         Run *next = r->next;
@@ -203,11 +248,13 @@ void runs_tick(Worker *w, uint64_t now){
                     r->kill_at = 0;
                 }
                 platform_sample(r->pid, &r->telemetry);
+                if(checkpoint_due) send_checkpoint(w, r, false);
             }
         }
         if(r->output.fd >= 0){
             Err e = output_pump(&r->output, &w->io, r->run, 8);
             if(r->reaped && e == OK){
+                if(!r->setup.stage) send_checkpoint(w, r, true);
                 send_result(w, r);
                 run_free(w, r);
             }
