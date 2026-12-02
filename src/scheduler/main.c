@@ -86,6 +86,7 @@ static void free_state(Scheduler *s){
         artifact_release(j->run_program);
         buffer_free(&j->output);
         buffer_free(&j->checkpoint);
+        buffer_free(&j->incoming);
         job_spec_free(&j->spec);
         free(j);
     }

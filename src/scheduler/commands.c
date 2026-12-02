@@ -194,6 +194,19 @@ static Err status(Peer *p, Job *j) {
     return send_buffer(p, STATUS_REPLY, &b);
 }
 
+// "migrate N": only a running job that isnt already being stopped. the worker sends SIGTERM and then SIGKILL,and the job goes back to the queue (no retry charged) away from this worker
+static Err migrate(Peer *p, Job *j) {
+    if (j->state != RUNNING || j->stop_reason != STOP_NONE || !j->worker || !j->worker->peer) {
+        return reply_error(p, BAD_STATE, ST_NONE, 0, "Job %llu is not RUNNING or is already stopping.",
+                           (unsigned long long)j->id);
+    }
+    log_line(&p->scheduler->log, "SCHEDULER", 0, "Client '%s' requested migration of Job %llu off Worker %llu", p->user,
+             (unsigned long long)j->id, (unsigned long long)j->worker->id);
+    send_stop(j, MIGRATE);
+    return reply(p, MIGRATE_REPLY, "Migrating Job %llu off Worker %llu. It will resume from checkpoint #%llu (or its final checkpoint).",
+                 (unsigned long long)j->id, (unsigned long long)j->worker->id, (unsigned long long)j->checkpoint_seq);
+}
+
 // "crons": one line for every template,cancelled ones are listed too
 static Err crons(Scheduler *s, Peer *p) {
     Buffer b = {0};
@@ -390,7 +403,7 @@ Err handle_command(Peer *p, const Frame *frame, uint64_t now) {
                  (unsigned long long)id);
         Job *j = NULL;
         Err error = lookup_job(p, id, &j);
-        return j ? reply_error(p, BAD_STATE, ST_NONE, 0, "migrate is not yet implemented.") : error;
+        return j ? migrate(p, j) : error;
     }
     default:
         return PROTOCOL_ERROR;

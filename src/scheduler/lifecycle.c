@@ -32,6 +32,7 @@ void job_transition(Scheduler *s, Job *j, JobState state, const char *reason, ui
         admission_release(s, j);
         artifact_release(j->program);
         j->program = NULL;
+        buffer_free(&j->incoming);
     }
     snprintf(j->last_reason, sizeof j->last_reason, "%s", reason);
     log_line(&s->log, "SCHEDULER", 0, "Job %llu %s -> %s (user %s; %s)",

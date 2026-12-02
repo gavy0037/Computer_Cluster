@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "sha256.h"
 
 #define SUSPECT_AFTER (2300 * NS_PER_MS) // 1 heartbeat missed
 #define DEAD_AFTER (6300 * NS_PER_MS) // 3 heartbeats missed in a row
@@ -85,6 +86,15 @@ static void remember_cached(WorkerRecord *w, Digest d){
 static Err send_run(Scheduler *s, Job *j, WorkerRecord *w, bool force_binary){
     Connection *c = &w->peer->io;
     Err e = OK;
+    // checkpoint goes first on every restart (migrate,preempt,dead worker),so the job can pick up where it stopped
+    if(j->checkpoint.len){
+        Sha256 h;
+        sha256_init(&h);
+        sha256_update(&h, j->checkpoint.data, j->checkpoint.len);
+        ArtifactRef ref = {.digest = sha256_finish(&h), .size = j->checkpoint.len};
+        strcpy(ref.safe_basename, "state");
+        e = send_blob(c, ++s->next_stream, 2, j->run, &ref, j->checkpoint.data);
+    }
     char hex[65];
     // MODE_FILE = the path had a slash so we read the file and ship it. otherwise its just a command name like "ls"
     if(e == OK && j->spec.mode == MODE_FILE){
@@ -272,6 +282,89 @@ static Err heartbeat(Scheduler *s, WorkerRecord *w, Reader *r, uint64_t now){
     return OK;
 }
 
+// the worker sends its full list of cached hashes (after it registers and after every eviction),this replaces what we thought it had
+static Err cache_items(WorkerRecord *w, Reader *r){
+    uint32_t n = get_u32(r);
+    if(r->error != OK || n > (r->len - r->pos) / DIGEST_BYTES) return PROTOCOL_ERROR;
+    Digest *list = n ? calloc(n, sizeof *list) : NULL;
+    if(n && !list) return IO_ERROR;
+    for(uint32_t i = 0; i < n; i++) get_raw(r, list[i].bytes, DIGEST_BYTES);
+    if(reader_done(r) != OK){
+        free(list);
+        return PROTOCOL_ERROR;
+    }
+    free(w->cached);
+    w->cached = list;
+    w->cached_count = n;
+    return OK;
+}
+
+// the worker lost a cached file,so forget it and send the exe again for the same run (no retry is charged)
+static Err cache_miss(Scheduler *s, WorkerRecord *w, Reader *r){
+    RunKey run = get_run(r);
+    if(reader_done(r) != OK) return PROTOCOL_ERROR;
+    Job *j = job_find(s, run.job_id);
+    if(!j || !j->reservation || j->worker != w || !run_equal(j->run, run) || j->spec.mode != MODE_FILE) return OK;
+    for(size_t i = 0; i < w->cached_count; i++){
+        if(digest_equal(w->cached[i], j->spec.artifact.digest)) w->cached[i] = w->cached[--w->cached_count];
+    }
+    log_line(&s->log, "SCHEDULER", 0, "Job %llu: cache missing on Worker %llu; retransferring without charging a retry",
+             (unsigned long long)j->id, (unsigned long long)w->id);
+    return send_run(s, j, w, true);
+}
+
+// checkpoint uploads come in as blob kind 2,the old one is only replaced once the new one is complete and its hash matches
+static Err checkpoint_blob(Scheduler *s, WorkerRecord *w, Frame *f, Reader *r, uint64_t now){
+    StreamId stream = get_u64(r);
+    if(f->type == BLOB_BEGIN){
+        uint16_t kind = get_u16(r);
+        RunKey run = get_run(r);
+        ArtifactRef ref;
+        if(get_artifact(r, &ref) != OK || reader_done(r) != OK || kind != 2) return PROTOCOL_ERROR;
+        Job *j = job_find(s, run.job_id);
+        if(!j || !j->reservation || j->worker != w || !run_equal(j->run, run)) return OK; // not the current run,just ignore it
+        buffer_free(&j->incoming);
+        j->incoming_stream = stream;
+        return OK;
+    }
+    Job *j = NULL;
+    for(size_t i = 0; i < s->job_count && !j; i++){
+        if(s->jobs[i]->incoming_stream == stream && s->jobs[i]->worker == w) j = s->jobs[i];
+    }
+    if(f->type == BLOB_CHUNK){
+        uint64_t offset = get_u64(r);
+        Buffer bytes = {0};
+        Err e = get_bytes(r, &bytes, TRANSFER_CHUNK_BYTES);
+        if(e == OK) e = reader_done(r);
+        if(e == OK && j && offset == j->incoming.len && j->incoming.len + bytes.len <= 1024u * 1024u){
+            e = buffer_append(&j->incoming, bytes.data, bytes.len);
+        }
+        buffer_free(&bytes);
+        return e;
+    }
+    uint64_t total = get_u64(r);
+    Digest d;
+    get_raw(r, d.bytes, DIGEST_BYTES);
+    if(reader_done(r) != OK) return PROTOCOL_ERROR;
+    if(!j) return OK;
+    j->incoming_stream = 0;
+    Sha256 h;
+    sha256_init(&h);
+    if(j->incoming.len) sha256_update(&h, j->incoming.data, j->incoming.len);
+    if(total != j->incoming.len || !digest_equal(sha256_finish(&h), d)){
+        buffer_free(&j->incoming); // half or broken upload,keep the old checkpoint
+        return OK;
+    }
+    buffer_free(&j->checkpoint);
+    j->checkpoint = j->incoming;
+    j->incoming = (Buffer){0};
+    j->checkpoint_seq++;
+    j->checkpoint_at = now;
+    log_line(&s->log, "SCHEDULER", 0, "Job %llu checkpoint #%llu received (%zu bytes)", (unsigned long long)j->id,
+             (unsigned long long)j->checkpoint_seq, j->checkpoint.len);
+    return OK;
+}
+
 // everything a registered worker can send us
 Err worker_message(Scheduler *s, Peer *p, Frame *f, uint64_t now){
     WorkerRecord *w = p->worker;
@@ -284,6 +377,10 @@ Err worker_message(Scheduler *s, Peer *p, Frame *f, uint64_t now){
     // every 2 sec, this is what keeps the worker alive
     case HEARTBEAT:
         return heartbeat(s, w, &r, now);
+    case CACHE_ITEMS:
+        return cache_items(w, &r);
+    case CACHE_MISS:
+        return cache_miss(s, w, &r);
     case STARTED: {
         RunKey run = get_run(&r);
         if(reader_done(&r) != OK) return PROTOCOL_ERROR;
@@ -309,6 +406,10 @@ Err worker_message(Scheduler *s, Peer *p, Frame *f, uint64_t now){
         job_result(s, w->id, &result, now);
         return OK;
     }
+    case BLOB_BEGIN:
+    case BLOB_CHUNK:
+    case BLOB_END:
+        return checkpoint_blob(s, w, f, &r, now);
     // anything else (heartbeats etc) isnt handled yet, so we just drop the connection
     // the worker wants to leave. it gets no new jobs from now on, but the ones it has keep running normally
     case DRAIN_BEGIN:

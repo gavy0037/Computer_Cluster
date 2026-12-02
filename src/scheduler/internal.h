@@ -87,6 +87,8 @@ struct Job {
     uint64_t checkpoint_seq; // number of the latest stored checkpoint
     Buffer checkpoint; // the actual saved progress bytes of the job (only the latest one)
     uint64_t checkpoint_at; // when it got saved, used for the "age" in status
+    Buffer incoming; // checkpoint that is still being uploaded,only replaces the real one when it arrives complete and the hash matches
+    StreamId incoming_stream; // which blob stream the incoming checkpoint is on,0 when nothing is uploading
     TemplateId template_id; // which cron template made this job,0 if someone submitted it by hand
 
 };
