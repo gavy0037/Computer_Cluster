@@ -90,6 +90,11 @@ static void free_state(Scheduler *s){
         free(j);
     }
     free(s->jobs);
+    for(size_t i = 0; i < s->cron_count; i++){
+        free(s->crons[i]->request.binary);
+        free(s->crons[i]);
+    }
+    free(s->crons);
     for(size_t i = 0; i < s->worker_count; i++){
         free(s->workers[i]->cached);
         free(s->workers[i]);
@@ -172,6 +177,7 @@ int main(int argc, char **argv){
         if(fds[0].revents & POLLIN) accept_peers(&s);
         // check if any worker was quiet for too long (SUSPECTED / DEAD)
         worker_timers(&s, now);
+        cron_tick(&s, now);
         // run the scheduler when something changed, and at least once every second no matter what
         if(s.scheduling_requested || now - s.last_pass >= NS_PER_SECOND) schedule_pass(&s, now);
         // push out whatever we queued up for each peer

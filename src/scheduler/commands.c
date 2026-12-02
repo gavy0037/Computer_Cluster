@@ -2,6 +2,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 // printf into a growing buffer, this is how we build the multi line replies (nodes, status)
 static void add(Buffer *b, const char *format, ...) {
@@ -29,15 +30,74 @@ static Err send_buffer(Peer *p, uint16_t type, Buffer *b) {
     return error;
 }
 
-// "submit": admission_begin does all the checking (queue full? bad flags?) and fills "why" if it says no
-static Err submit(Peer *p, const SubmitRequest *request, uint64_t now) {
+// puts one normal job from the template into the queue,the first one goes in right away and then every N seconds (overlap is fine)
+static Err inject(Scheduler *s, CronTemplate *t, uint64_t now) {
     ErrorDetail why = {0};
     JobId id;
-    Err error = admission_begin(p->scheduler, p->user, request, now, &why, &id);
+    SubmitRequest copy = t->request;
+    copy.every_seconds = 0;
+    Err error = admission_begin(s, t->owner, &copy, now, &why, &id);
+    // queue full = try again next tick,we dont move next_due so it stays in the past
+    if (error == QUEUE_FULL) {
+        return error;
+    }
+    t->next_due = deadline_after(now, (uint64_t)t->request.every_seconds * NS_PER_SECOND);
+    if (error != OK) {
+        return error;
+    }
+    t->runs++;
+    job_find(s, id)->template_id = t->id;
+    log_line(&s->log, "SCHEDULER", 0, "Cron %llu injected Job %llu (run #%llu) for %s", (unsigned long long)t->id,
+             (unsigned long long)id, (unsigned long long)t->runs, t->owner);
+    owner_event(s, t->owner, "Cron %llu injected Job %llu (run #%llu).", (unsigned long long)t->id,
+                (unsigned long long)id, (unsigned long long)t->runs);
+    return OK;
+}
+
+// called from the main loop every turn,injects for every template that is due
+void cron_tick(Scheduler *s, uint64_t now) {
+    for (size_t i = 0; i < s->cron_count; i++) {
+        CronTemplate *t = s->crons[i];
+        if (!t->cancelled && now >= t->next_due) {
+            inject(s, t, now);
+        }
+    }
+}
+
+// "submit": admission_begin does all the checking (queue full? bad flags?) and fills "why" if it says no
+static Err submit(Peer *p, const SubmitRequest *request, uint64_t now) {
+    Scheduler *s = p->scheduler;
+    ErrorDetail why = {0};
+    // -every means "make a template",no job is created here
+    if (request->every_seconds) {
+        Err error = validate_submit(request, &why);
+        if (error != OK) {
+            return reply_error(p, error, ST_NONE, 0, "%s", why.text);
+        }
+        CronTemplate *t = calloc(1, sizeof *t);
+        void *next = s->crons;
+        if (!t || store_pointer(s->crons, &s->cron_count, &s->cron_cap, t, &next) != OK) {
+            free(t);
+            return reply_error(p, IO_ERROR, ST_NONE, 0, "Could not register the template.");
+        }
+        s->crons = next;
+        t->id = ++s->next_template;
+        snprintf(t->owner, sizeof t->owner, "%s", p->user);
+        t->request = *request;
+        t->request.binary = strdup(request->binary); // the caller frees its own copy,so the template needs one of its own
+        log_line(&s->log, "SCHEDULER", 0, "Cron template %llu registered by %s (every %us)", (unsigned long long)t->id,
+                 p->user, t->request.every_seconds);
+        error = reply(p, SUBMIT_REPLY, "Cron template registered. Template ID: %llu; interval %us.",
+                      (unsigned long long)t->id, t->request.every_seconds);
+        inject(s, t, now);
+        return error;
+    }
+    JobId id;
+    Err error = admission_begin(s, p->user, request, now, &why, &id);
     if (error != OK) {
         return reply_error(p, error, ST_NONE, 0, "%s", why.text);
     }
-    Job *j = job_find(p->scheduler, id);
+    Job *j = job_find(s, id);
     if (j->state != WAITING) {
         return reply(p, SUBMIT_REPLY, "Job submitted. Job ID assigned: %llu", (unsigned long long)id);
     }
@@ -134,6 +194,35 @@ static Err status(Peer *p, Job *j) {
     return send_buffer(p, STATUS_REPLY, &b);
 }
 
+// "crons": one line for every template,cancelled ones are listed too
+static Err crons(Scheduler *s, Peer *p) {
+    Buffer b = {0};
+    add(&b, "--- Cron templates: ID Interval Runs User Command State ---\n");
+    for (size_t i = 0; i < s->cron_count; i++) {
+        CronTemplate *t = s->crons[i];
+        add(&b, "%llu %us %llu %s %s %s\n", (unsigned long long)t->id, t->request.every_seconds,
+            (unsigned long long)t->runs, t->owner, t->request.binary, t->cancelled ? "CANCELLED" : "ACTIVE");
+    }
+    if (!s->cron_count) {
+        add(&b, "(none)");
+    }
+    return send_buffer(p, CRONS_REPLY, &b);
+}
+
+// "cancel-cron N": no more copies,the ones already queued or running are left alone
+static Err cancel_cron(Scheduler *s, Peer *p, TemplateId id) {
+    CronTemplate *t = id <= s->cron_count ? s->crons[id - 1] : NULL; // ids start at 1 and never get removed
+    if (!t) {
+        return reply_error(p, NOT_FOUND, ST_NONE, 0, "Unknown cron template %llu.", (unsigned long long)id);
+    }
+    if (t->cancelled) {
+        return reply_error(p, CANCELLED_TEMPLATE, ST_NONE, 0, "Cron %llu is already cancelled.", (unsigned long long)id);
+    }
+    t->cancelled = true;
+    log_line(&s->log, "SCHEDULER", 0, "Client '%s' cancelled cron template %llu", p->user, (unsigned long long)id);
+    return reply(p, CANCEL_CRON_REPLY, "Cron %llu cancelled. Existing jobs continue.", (unsigned long long)id);
+}
+
 static Err logs(Peer *p, Job *j, bool follow) {
     Err error = logs_send(p->scheduler, p, j->id, follow);
     if (error == BUSY) {
@@ -209,7 +298,7 @@ Err handle_command(Peer *p, const Frame *frame, uint64_t now) {
             return PROTOCOL_ERROR;
         }
         log_line(&s->log, "SCHEDULER", 0, "Client '%s' command: crons", p->user);
-        return reply_error(p, BAD_STATE, ST_NONE, 0, "crons is not yet implemented.");
+        return crons(s, p);
     case CANCEL_CRON_REQ: {
         uint64_t id = get_u64(&r);
         if (reader_done(&r) != OK) {
@@ -224,7 +313,7 @@ Err handle_command(Peer *p, const Frame *frame, uint64_t now) {
         if (!id) {
             return reply_error(p, INVALID_ARGUMENT, ST_NONE, 0, "Cron template ID must be positive.");
         }
-        return reply_error(p, BAD_STATE, ST_NONE, 0, "cancel-cron is not yet implemented.");
+        return cancel_cron(s, p, id);
     }
     case UNFOLLOW_REQ: {
         if (reader_done(&r) != OK) {

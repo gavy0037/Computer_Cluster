@@ -50,6 +50,16 @@ typedef struct WorkerRecord{
 
 } WorkerRecord;
 
+// one -every template: it is not a job,it just drops a fresh copy of itself into the queue every few seconds
+typedef struct {
+    TemplateId id; // template numbers have their own counter starting at 1
+    char owner[USERNAME_BYTES]; // user who registered it,every copy belongs to them
+    SubmitRequest request; // our own copy of the submit flags,used for every injected job
+    uint64_t next_due; // monotonic time when the next copy should go in
+    uint64_t runs; // how many copies went in so far
+    bool cancelled; // cancel-cron was called,no more copies after this
+} CronTemplate;
+
 struct Job {
     JobId id;
     char owner[USERNAME_BYTES], requester[USERNAME_BYTES]; // owning user and current requester
@@ -77,6 +87,7 @@ struct Job {
     uint64_t checkpoint_seq; // number of the latest stored checkpoint
     Buffer checkpoint; // the actual saved progress bytes of the job (only the latest one)
     uint64_t checkpoint_at; // when it got saved, used for the "age" in status
+    TemplateId template_id; // which cron template made this job,0 if someone submitted it by hand
 
 };
 
@@ -96,6 +107,9 @@ struct Scheduler {
     uint64_t next_job, next_worker, next_run, next_stream, next_event;
     uint64_t last_pass; // monotonic time of the last scheduling pass
     uint16_t port; // the tcp port we listen on (also what we tell ppl over udp discovery)
+    CronTemplate **crons; // all the templates,cancelled ones stay in the list so ids never change
+    size_t cron_count, cron_cap;
+    uint64_t next_template; // last template id we gave out
     int listen_fd, discovery_fd; // the 2 sockets: tcp for connections, udp for the "where r u" questions
 };
 
@@ -120,6 +134,7 @@ void release_run(Scheduler *s, Job *j);
 
 void admission_release(Scheduler *s, Job *j);
 Err admission_return(Scheduler *s, Job *j, const char *why, uint64_t now);
+void cron_tick(Scheduler *s, uint64_t now); // injects a copy for every template that is due
 void resolve_dependencies(Scheduler *s, uint64_t now); // WAITING jobs become QUEUED or CANCELLED depending on their dependencies
 Err validate_submit(const SubmitRequest *request, ErrorDetail *why);
 Err admission_begin(Scheduler *s, const char *owner, const SubmitRequest *request, uint64_t now, ErrorDetail *why, JobId *out);
