@@ -139,6 +139,60 @@ static bool quota_skip(Scheduler *s, Job *j, Job **order, size_t count){
     return false;
 }
 
+// victims go lowest priority first (biggest number),and newest first when tied
+static int victim_order(const void *left, const void *right){
+    const Job *a = *(Job *const *)left, *b = *(Job *const *)right;
+    if(a->spec.base_priority != b->spec.base_priority) return b->spec.base_priority - a->spec.base_priority;
+    return (a->id < b->id) - (a->id > b->id);
+}
+
+// stops just enough preemptible lower priority jobs on one worker so that urgent job u fits there
+static void try_preemption(Scheduler *s, Job *u){
+    for(size_t i = 0; i < s->job_count; i++){
+        Job *v = s->jobs[i];
+        if(v->held_for == u->id && v->reservation && v->stop_reason == PREEMPT) return; // one is already being stopped for u
+    }
+    Job **victims = malloc(s->job_count * sizeof *victims);
+    if(!victims) return;
+    for(size_t w = 0; w < s->worker_count; w++){
+        WorkerRecord *worker = s->workers[w];
+        if(!usable(worker) || !resources_fit(worker->capacity, u->spec.resources)) continue;
+        size_t n = 0;
+        for(size_t i = 0; i < s->job_count; i++){
+            Job *v = s->jobs[i];
+            if(v->worker == worker && v->reservation && v->counted_running && v->spec.preemptible &&
+               v->stop_reason == STOP_NONE && v->spec.base_priority > 1){
+                victims[n++] = v;
+            }
+        }
+        qsort(victims, n, sizeof *victims, victim_order);
+        Resource room = worker_free(worker);
+        size_t take = 0;
+        while(take < n && !resources_fit(room, u->spec.resources)){
+            Resource r = victims[take++]->spec.resources;
+            room.cores += r.cores;
+            room.ram_bytes += r.ram_bytes;
+            room.gpus += r.gpus;
+        }
+        if(!resources_fit(room, u->spec.resources)) continue;
+        for(size_t i = 0; i < take; i++){
+            Job *v = victims[i];
+            log_line(&s->log, "SCHEDULER", 0, "Preempting Job %llu on Worker %llu for priority 1 Job %llu",
+                     (unsigned long long)v->id, (unsigned long long)worker->id, (unsigned long long)u->id);
+            v->held_for = u->id;
+            send_stop(v, PREEMPT);
+        }
+        break;
+    }
+    free(victims);
+}
+
+// a preempted victim has to wait until its urgent job started,ended or got cancelled
+static bool held(const Scheduler *s, const Job *j){
+    const Job *u = j->held_for ? job_find(s, j->held_for) : NULL;
+    return u && u->state == QUEUED;
+}
+
 // one pass over the queued jobs: fifo stops at the first job that cannot be placed,priority goes on
 void schedule_pass(Scheduler *s, uint64_t now){
     s->scheduling_requested = false;
@@ -150,7 +204,12 @@ void schedule_pass(Scheduler *s, uint64_t now){
     for(size_t i = 0; i < s->job_count; i++){
         Job *j = s->jobs[i];
         if(j->state != QUEUED || j->reservation) continue;
+        uint8_t before = j->effective_priority; // old value,so we can tell if the job aged
         j->effective_priority = s->priority ? job_priority(j, now) : 1;
+        if(s->priority && before && j->effective_priority < before){
+            log_line(&s->log, "SCHEDULER", 0, "Job %llu aged: priority %u -> %u", (unsigned long long)j->id,
+                     before, j->effective_priority);
+        }
         order[count++] = j;
     }
     qsort(order, count, sizeof *order, ordered_jobs);
@@ -161,12 +220,15 @@ void schedule_pass(Scheduler *s, uint64_t now){
             if(!s->priority) break; // fifo waits for the oldest job's executable to be read
             continue;
         }
-        if(quota_skip(s, j, order, count)) continue;
+        if(held(s, j) || quota_skip(s, j, order, count)) continue;
         WorkerRecord *w = pick_worker(s, j);
         if(w){
+            j->quota_logged = false;
             if(send_assignment(s, j, w, now) != OK) schedule_request(s);
             continue;
         }
+        uint8_t prio = s->priority ? j->effective_priority : j->spec.base_priority;
+        if(prio == 1) try_preemption(s, j);
         if(!s->priority) break; // fifo head-of-line blocking
     }
     free(order);

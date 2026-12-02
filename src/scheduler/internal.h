@@ -63,6 +63,7 @@ struct Job {
     bool pending, reservation, counted_running;
     bool program_ready; // executable preparation finished so this job can be assigned
     uint8_t effective_priority; // ordering key for the current scheduling pass
+    JobId held_for; // id of the urgent job this victim is waiting behind,0 if none
     bool quota_logged; // already printed ,so we dont spam it every pass
 
     uint64_t queued_since, queued_total;

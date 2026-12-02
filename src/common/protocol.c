@@ -483,7 +483,7 @@ Err get_submit(Reader *r, SubmitRequest *out){
     x.group_id = get_u64(r);
     uint32_t n = get_u32(r);
     if(n > PENDING_CAPACITY) r->error = PROTOCOL_ERROR;
-    for(int i = 0; r->error == OK && i < n; i++){
+    for(uint32_t i = 0; r->error == OK && i < n; i++){
         x.dependencies[i].kind = (DependencyKind)get_u8(r);
         x.dependencies[i].id = get_u64(r);
         if(x.dependencies[i].kind != DEP_JOB && x.dependencies[i].kind != DEP_GROUP) r->error = PROTOCOL_ERROR;
