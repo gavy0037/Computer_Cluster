@@ -272,7 +272,12 @@ void runs_tick(Worker *w, uint64_t now){
                     kill(-r->pid, SIGKILL);
                     r->kill_at = 0;
                 }
-                platform_sample(r->pid, &r->telemetry);
+                if(platform_sample(r->pid, &r->telemetry) == OK && r->intent == STOP_NONE &&
+                   (r->telemetry.valid_mask & VALID_RSS) &&
+                   r->telemetry.rss_bytes > r->spec.resources.ram_bytes){
+                    // RLIMIT_AS only makes malloc fail, so also stop when resident memory exceeds -ram
+                    run_stop(w, r, MEMORY_LIMIT);
+                }
                 if(checkpoint_due) send_checkpoint(w, r, false);
             }
         }
