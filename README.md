@@ -26,15 +26,6 @@ A distributed job scheduler in C11 for Linux: a central scheduler places user jo
 
 Topology is a single scheduler with N workers and M clients. The scheduler is the only coordinator; there is no peer-to-peer traffic.
 
-**Design choices (all verified in the source):**
-
-- **Single-threaded event loops.** The scheduler, worker and client each run one `poll()` loop (100 ms tick) over non-blocking sockets. Scheduler state (jobs, workers, queue) is touched only from that loop, so it needs no locks. The scheduler's one extra thread loads job executables from disk and hashes them. It communicates with the loop through a mutex/condvar-protected task queue and a notify pipe ([src/scheduler/artifacts.c](src/scheduler/artifacts.c)).
-- **Wire format.** Every frame is `[u32 payload_len][u32 type][payload]`, big-endian, with a 64 KiB payload cap. The decoder is incremental, so partial reads are handled. Variable-length fields are length-checked on decode, and trailing bytes are rejected ([src/common/protocol.c](src/common/protocol.c)). There are about 40 message types ([include/protocol.h](include/protocol.h)).
-- **Backpressure.** Each connection has a bounded output queue with two traffic classes. Bulk data (`TX_DATA`) is refused 16 KiB before control messages (`TX_CONTROL`) are, so heartbeats and control traffic are not starved by file transfers. A full queue returns `WOULD_BLOCK` instead of blocking.
-- **Binary distribution with a content-addressed cache.** The scheduler SHA-256 hashes each submitted executable. A worker advertises the digests it holds (`CACHE_ITEMS`) and the scheduler streams the file in 8 KiB `BLOB_CHUNK` frames only on a cache miss. The cache is LRU-evicted, with a size limit.
-- **Placement policy** ([src/scheduler/policy.c](src/scheduler/policy.c)). Among workers with enough free cores/RAM/GPUs, the scheduler picks by: idle over busy, then binary already cached, then lower CPU load (from `getloadavg`), then fewer running jobs, then lower ID. The deciding rule is logged for each assignment.
-- **Queue policy.** `FIFO` blocks at the head of the line. `PRIORITY` uses priorities 1 to 3, ordered by submission ID within a level. Waiting jobs age by one level every 10 s, so low-priority jobs are not starved.
-
 ## Key Features & Fault Tolerance
 
 - **Failure detection.** Workers send a `HEARTBEAT` every 2 s, carrying CPU load and per-job telemetry (RSS, page faults, CPU time). A worker silent for 2.3 s becomes `SUSPECTED`; after 6.3 s it becomes `DEAD`, its socket is closed, and its jobs are rescued. A heartbeat from a suspected worker restores it.
@@ -45,18 +36,6 @@ Topology is a single scheduler with N workers and M clients. The scheduler is th
 - **Scheduling features.** Job dependencies (`-depends-on 3,g2`: a job ID or a group), recurring jobs (`-every S`), per-user fair share (a user holding more than half of the live cores is skipped while another user waits), priority-1 preemption of `-preemptible` jobs, and live migration.
 - **Observability.** Every job has a state machine with a diagnosis string (timeout, memory limit, signal, exit code). The last 64 KB of output is retained and can be streamed live with `logs -f`. Owners get async `EVENT` pushes.
 - **Limitations.** The scheduler is a single point of failure. Its state is in memory only, with no replication, persistence or consensus. When a worker loses its scheduler connection it kills its jobs and re-registers under a new ID.
-## Benchmarks / Performance
-
-No benchmark harness or results are in the repo. Placeholders for your numbers:
-
-| Metric | 1 worker | 2 workers | 4 workers | 8 workers |
-|---|---|---|---|---|
-| Jobs/s submitted → completed (no-op job) | [TODO] | [TODO] | [TODO] | [TODO] |
-| Submit → RUNNING latency, p50 / p99 (cache hit) | [TODO] | [TODO] | [TODO] | [TODO] |
-| Submit → RUNNING latency, p50 / p99 (cache miss, N MB binary) | [TODO] | [TODO] | [TODO] | [TODO] |
-| Failure detection → job rerunning (s) | [TODO] | [TODO] | [TODO] | [TODO] |
-
-Test environment: [TODO: CPU, cores, RAM, kernel, loopback or LAN].
 
 ## Quickstart (Local Cluster Simulation)
 
