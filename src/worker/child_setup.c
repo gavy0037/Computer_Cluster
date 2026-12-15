@@ -144,7 +144,7 @@ Err child_setup_exec(const RunPreparation *p, int error_fd){
     }
     if(in > STDERR_FILENO) close(in);
     if(out > STDERR_FILENO) close(out);
-    if(setenv("OSN_CHECKPOINT_DIR", checkpoint, 1) < 0) setup_failure(error_fd, ST_ENVIRONMENT);
+    if(setenv("CLUSTER_CHECKPOINT_DIR", checkpoint, 1) < 0) setup_failure(error_fd, ST_ENVIRONMENT);
     sigset_t empty;
     sigemptyset(&empty);
     if(sigprocmask(SIG_SETMASK, &empty, NULL) < 0) setup_failure(error_fd, ST_SESSION);

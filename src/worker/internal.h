@@ -80,7 +80,7 @@ typedef struct {
 typedef struct Run {
     RunKey run;
     JobSpec spec;
-    char directory[MAX_PATH_BYTES]; // /tmp/osn_job_<id>
+    char directory[MAX_PATH_BYTES]; // /tmp/cluster_job_<id>
     pid_t pid;                      // process group leader,zero before fork
     bool reaped;
     int status;                     // wait status once reaped

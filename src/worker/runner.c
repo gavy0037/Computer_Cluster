@@ -97,7 +97,7 @@ static void run_free(Worker *w, Run *r){
     free(r);
 }
 
-// creates /tmp/osn_job_<id>,stages the checkpoint,forks and execs the job
+// creates /tmp/cluster_job_<id>,stages the checkpoint,forks and execs the job
 Err run_start(Worker *w, RunKey key, JobSpec *spec){
     Run *r = calloc(1, sizeof *r);
     if(!r) return IO_ERROR;
@@ -110,7 +110,7 @@ Err run_start(Worker *w, RunKey key, JobSpec *spec){
     r->next = w->runs;
     w->runs = r;
     RunPreparation p = {.spec = r->spec, .parent_pid = getpid(), .worker_uid = geteuid(), .nobody_uid = w->nobody_uid, .nobody_gid = w->nobody_gid};
-    snprintf(r->directory, sizeof r->directory, "/tmp/osn_job_%llu", (unsigned long long)key.job_id);
+    snprintf(r->directory, sizeof r->directory, "/tmp/cluster_job_%llu", (unsigned long long)key.job_id);
     snprintf(p.directory, sizeof p.directory, "%s", r->directory);
     if(r->spec.mode == MODE_FILE){
         if(cache_lookup_pin(&w->cache, &r->spec.artifact, &r->entry) != OK){

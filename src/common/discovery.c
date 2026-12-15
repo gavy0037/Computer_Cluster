@@ -10,7 +10,7 @@
 #include <stdio.h>
 #include <poll.h>
 
-#define DISCOVERY_MAGIC "OSN_CLUSTER_V1"
+#define DISCOVERY_MAGIC "CLUSTER_CLUSTER_V1"
 
 static Err udp_open(uint16_t port, bool responder, int *out){
     int fd = socket(AF_INET, SOCK_DGRAM, 0), one = 1;

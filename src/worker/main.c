@@ -253,8 +253,8 @@ int main(int argc, char **argv){
     }else{
         log_line(&w.log, "WORKER", 0, "WARNING: Worker is not root; jobs run without privilege-dropping or chown. Use sudo for isolation.");
     }
-    const char *dir = getenv("OSN_CACHE_DIR");
-    const char *mb = getenv("OSN_CACHE_SIZE_MB");
+    const char *dir = getenv("CLUSTER_CACHE_DIR");
+    const char *mb = getenv("CLUSTER_CACHE_SIZE_MB");
     uint64_t limit_mb = 512;
     if(mb && !parse_number(mb, true, UINT64_MAX / BYTES_PER_MIB, &limit_mb)) limit_mb = 512;
     Err e = cache_open(&w.cache, dir && *dir ? dir : "cache", limit_mb * BYTES_PER_MIB);
